@@ -34,9 +34,49 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
     python.is_file().then_some(python)
 }
 
+/// What the UI picked in Settings for the brain this launch starts: the
+/// model, speech-to-text, safety checker and the API key typed in Settings
+/// (environment variables for this child process only; never arguments,
+/// files or logs). Empty: the brain's config file and environment decide.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrainOptions {
+    pub provider: Option<String>,
+    pub stt: Option<String>,
+    pub stt_language: Option<String>,
+    pub decider: Option<String>,
+    /// (variable name, value) pairs for the brain process only.
+    pub env: Vec<(String, String)>,
+}
+
+impl BrainOptions {
+    fn apply(&self, cmd: &mut Command) {
+        if let Some(p) = self.provider.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--app-provider").arg(p);
+        }
+        if let Some(d) = self.decider.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--decider").arg(d);
+        }
+        if let Some(stt) = self.stt.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--stt").arg(stt);
+        }
+        if let Some(lang) = self.stt_language.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--stt-language").arg(lang);
+        }
+        for (name, value) in &self.env {
+            cmd.env(name, value);
+        }
+    }
+}
+
 /// The brain command `freefall-brain.cmd` runs, on `addr`.
 /// `token`: the owner token the brain proves to this client.
 pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
+    command_with(python, addr, token, &BrainOptions::default())
+}
+
+/// [`command`] with the Settings the UI sends (`--app-provider`, `--decider`,
+/// `--stt`, `--stt-language` and the typed key's environment).
+pub fn command_with(python: &Path, addr: SocketAddr, token: &str, options: &BrainOptions) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
@@ -55,6 +95,7 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // A brain given an owner token serves only the app holding it.
         // The brain reads it once and removes it from its environment.
         .env(owner::TOKEN_ENV, token);
+    options.apply(&mut cmd);
     cmd
 }
 
@@ -174,6 +215,7 @@ fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>
         while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
             let line = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
+            freefall_client_core::logs::append_line(&line);
             let mut lines = output.lock().unwrap_or_else(|e| e.into_inner());
             lines.push(line);
             if lines.len() > KEEP_LINES {
@@ -217,6 +259,17 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
 
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
+    ensure_with_options(url, exe, wait, launcher, &BrainOptions::default())
+}
+
+/// [`ensure_with`] with the UI's Settings for a brain this launch starts.
+pub fn ensure_with_options(
+    url: &str,
+    exe: &Path,
+    wait: Duration,
+    launcher: Option<String>,
+    options: &BrainOptions,
+) -> Result<Ensured, String> {
     let unverified = || Ensured {
         started: None,
         url: url.to_string(),
@@ -245,7 +298,7 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let started = StartedBrain::start(command_with(&python, addr, &token, options), addr, wait)?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),

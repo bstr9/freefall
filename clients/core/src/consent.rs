@@ -68,6 +68,21 @@ impl Gate {
         serde_json::from_str::<Stored>(&text).ok().map(|s| s.accepted)
     }
 
+    /// Whether every recipient was accepted on an earlier run (no question
+    /// needed). The UI uses this to skip its consent screen.
+    pub fn is_accepted(&self, recipients: &[String]) -> bool {
+        self.accepted()
+            .is_some_and(|a| recipients.iter().all(|r| a.contains(r)))
+    }
+
+    /// Remember that the user accepted `recipients` (the UI's Accept button,
+    /// after it showed the same disclosure text the terminal gate shows).
+    pub fn remember_recipients(&self, recipients: &[String]) -> Result<(), String> {
+        let mut accepted = self.accepted().unwrap_or_default();
+        accepted.extend(recipients.iter().cloned());
+        self.remember(accepted)
+    }
+
     fn remember(&self, accepted: BTreeSet<String>) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         if let Some(dir) = path.parent() {
@@ -109,8 +124,8 @@ impl Gate {
                 String::new()
             };
             let question = format!(
-                "Freefall sends your screen, the text you type and the text of the app you use to {whom}, \
-                 while this run lasts.{changed} No screen is sent before you accept. \
+                "Freefall sends your screen, your voice when you hold the talk key, the text you type and the \
+                 text of the app you use to {whom}, while this run lasts.{changed} No screen is sent before you accept. \
                  Press Enter to accept, or type n and Enter to stop: "
             );
             let answer = (self.ask)(&question);
@@ -135,6 +150,32 @@ impl Gate {
         output_sharing(&self.sharing, output);
         Ok(())
     }
+}
+
+/// Drive mode moves the user's real mouse and keyboard, so every run that
+/// asks for it needs a fresh yes; unlike the recipients above, it is never
+/// remembered. `flag` (`--drive-consent`) accepts on the command line.
+/// Otherwise `ask` gets the question and only typing `drive` accepts. An
+/// error means Drive must not run: nothing was captured, sent or posted yet.
+pub fn check_drive(flag: bool, ask: &mut Ask) -> Result<String, String> {
+    if flag {
+        return Ok("drive: accepted with --drive-consent (your real mouse and keyboard will move)".into());
+    }
+    let question = "Drive mode moves your real mouse and keyboard on this computer; Esc twice stops it. \
+                    Type 'drive' and press Enter to allow it for this run, or anything else to stop: ";
+    let answer = (ask)(question);
+    if answer
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("drive"))
+    {
+        return Ok("drive: accepted in the terminal (your real mouse and keyboard will move)".into());
+    }
+    Err(match answer {
+        None => "drive mode needs your yes before it moves your real mouse and keyboard, and no one could \
+                 answer (no terminal). Run it in a terminal, or add --drive-consent to accept."
+            .into(),
+        Some(_) => "drive mode was not accepted".into(),
+    })
 }
 
 fn output_sharing(sharing: &Option<String>, output: &mut dyn FnMut(String)) {
@@ -175,7 +216,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// The question on stderr, the answer from stdin; None when stdin is not a
 /// terminal (a menu entry, a pipe) or at end of input.
-fn ask_terminal(question: &str) -> Option<String> {
+pub fn ask_terminal(question: &str) -> Option<String> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return None;
@@ -325,6 +366,58 @@ mod tests {
             out,
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An asker that answers `answers` in order and records each question.
+    fn drive_asker(answers: &[Option<&str>]) -> (Ask, Rc<RefCell<Vec<String>>>) {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        let mut answers: Vec<Option<String>> = answers.iter().map(|a| a.map(String::from)).collect();
+        answers.reverse();
+        let ask = Box::new(move |q: &str| {
+            log.borrow_mut().push(q.to_string());
+            answers.pop().flatten()
+        });
+        (ask, asked)
+    }
+
+    #[test]
+    fn drive_consent_accepts_only_the_word_drive_or_the_flag() {
+        let (mut ask, asked) = drive_asker(&[Some("y\n"), Some(" Drive \n")]);
+        let err = check_drive(false, &mut ask).unwrap_err();
+        assert_eq!(err, "drive mode was not accepted");
+        assert!(asked.borrow()[0].contains("moves your real mouse and keyboard"));
+        let ok = check_drive(false, &mut ask).unwrap();
+        assert!(ok.starts_with("drive: accepted in the terminal"), "{ok}");
+        assert_eq!(asked.borrow().len(), 2);
+        // The flag accepts without asking, and is a fresh yes each run.
+        let (mut ask, asked) = drive_asker(&[]);
+        let ok = check_drive(true, &mut ask).unwrap();
+        assert!(ok.starts_with("drive: accepted with --drive-consent"), "{ok}");
+        assert!(asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn drive_consent_without_a_terminal_says_how_to_accept() {
+        let (mut ask, _) = drive_asker(&[None]);
+        let err = check_drive(false, &mut ask).unwrap_err();
+        assert!(err.starts_with("drive mode needs your yes"), "{err}");
+        assert!(err.contains("--drive-consent"), "{err}");
+    }
+
+    #[test]
+    fn the_ui_gate_checks_and_remembers_recipients() {
+        let d = dir("ui-gate");
+        let path = d.join(FILE);
+        let g = Gate::new(Some(path.clone()), false, Box::new(|_| None));
+        let who = names(&["Anthropic"]);
+        assert!(!g.is_accepted(&who), "nothing accepted yet");
+        g.remember_recipients(&who).unwrap();
+        assert!(g.is_accepted(&who));
+        assert!(!g.is_accepted(&names(&["Anthropic", "OpenAI"])));
+        g.remember_recipients(&names(&["OpenAI"])).unwrap();
+        assert!(g.is_accepted(&names(&["Anthropic", "OpenAI"])));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

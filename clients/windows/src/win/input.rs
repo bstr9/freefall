@@ -14,13 +14,15 @@ use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    BringWindowToTop, GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -44,6 +46,51 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// The window is the bound instance's (same pid, same start time).
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+}
+
+/// Bring the bound app's topmost window to the foreground, as clicking it
+/// would, and wait up to half a second until it is: Private Drive sends keys
+/// through SendInput to whatever window is in front, and the terminal that
+/// started Freefall usually is. False when no window of the target can be
+/// brought forward (the caller then refuses the keys).
+fn focus_target(target: TargetBinding) -> bool {
+    if probe::start_time(target.pid) != Some(target.start_time) {
+        return false;
+    }
+    let Some((h, iconic)) = winlist::focus_window(&probe::raw_windows(), target) else {
+        return false;
+    };
+    let h = probe::hwnd(h);
+    // SAFETY: plain window activation calls; `h` belongs to the target
+    // (checked above through winlist::focus_window).
+    unsafe {
+        if iconic {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let cur = GetCurrentThreadId();
+        // Attach to the foreground thread's input queue so Windows allows this
+        // process to hand the foreground over to the target (SetForegroundWindow
+        // restrictions).
+        let attached = fg_thread != 0 && fg_thread != cur && AttachThreadInput(cur, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(cur, fg_thread, false);
+        }
+        for _ in 0..25 {
+            if owned_by(GetForegroundWindow(), target) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    false
 }
 
 /// The target's control that takes keys: the thread's focus window; when
@@ -219,6 +266,18 @@ impl WinInput {
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
+            // SendInput acts on the foreground window and on whatever window
+            // is under the pointer: when the bound app is behind the terminal
+            // that started Freefall (or minimized), bring it to the front
+            // first, as clicking it would. Nothing is sent if it cannot.
+            let acts = events.iter().any(|e| !matches!(e, PlannedEvent::Sleep { .. }));
+            if acts {
+                // SAFETY: a plain read.
+                let front = unsafe { GetForegroundWindow() };
+                if !owned_by(front, target) && !focus_target(target) {
+                    return Err("off_target_window: the target app is not in front".into());
+                }
+            }
             let mut cursor = POINT::default();
             // SAFETY: plain reads; results are checked before use.
             let (cursor, front) = unsafe {

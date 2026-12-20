@@ -371,6 +371,11 @@ public struct InputNack: Codable, Equatable, Sendable {
 /// A typed request. `replay: true` (History's "Replay in Dry-run") starts it
 /// as a model task (origin "model"): a replayed title may be model text, so
 /// it never becomes a remembered task or preference. Absent = typed by the user.
+public struct InputAudioEnd: Codable, Equatable, Sendable {
+    public var pointer: ClientState.Point?
+    public init(pointer: ClientState.Point? = nil) { self.pointer = pointer }
+}
+
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?

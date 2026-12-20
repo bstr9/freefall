@@ -29,6 +29,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod brain;
 pub mod display;
 pub mod input;
 pub mod keysyms;
@@ -156,6 +157,8 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        // Drive asks a fresh yes (or takes --drive-consent) before the first frame.
+        drive_ask: Some(Box::new(freefall_client_core::consent::ask_terminal)),
         owner_token: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)

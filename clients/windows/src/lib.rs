@@ -143,6 +143,8 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        // Drive asks a fresh yes (or takes --drive-consent) before the first frame.
+        drive_ask: Some(Box::new(freefall_client_core::consent::ask_terminal)),
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
@@ -154,6 +156,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
+        drive_ask: Some(Box::new(freefall_client_core::consent::ask_terminal)),
         owner_token,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())

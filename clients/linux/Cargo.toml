@@ -11,6 +11,12 @@ publish.workspace = true
 name = "freefall-linux"
 path = "src/main.rs"
 
+# The desktop UI (popover + companion overlay + tray): the same client with
+# an egui front end (clients/ui).
+[[bin]]
+name = "freefall-linux-ui"
+path = "src/bin/freefall-ui.rs"
+
 [features]
 # Wayland capture through PipeWire. Needs libpipewire-0.3 and clang at build
 # time, so it is off for plain builds (and for the cross check on macOS); the
@@ -19,6 +25,7 @@ pipewire = ["dep:pipewire"]
 
 [dependencies]
 freefall-client-core.workspace = true
+freefall-ui = { path = "../ui" }
 # Pure Rust JPEG encoder (no C library), used on every OS so it is tested on macOS.
 jpeg-encoder = "=0.6.1"
 

@@ -5,13 +5,19 @@
 #                                      none is running, then the client
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
 #   Freefall.AppImage client [flags]   run only the client
+#   Freefall.AppImage ui [flags]       run only the desktop UI (tray, popover,
+#                                      companion overlay; starts its own brain)
 #
-# Client flags: freefall-linux --help. Dry-run is the default mode; full
-# screen is the default capture, --private NAME binds one app instead.
+# A desktop session (no terminal on stdin, DISPLAY or WAYLAND_DISPLAY set and
+# the UI binary there) starts the UI instead of the terminal client; FREEFALL_UI=1
+# or =0 picks one explicitly. Client flags: freefall-linux --help. Dry-run is
+# the default mode; full screen is the default capture, --private NAME binds
+# one app instead.
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
 PY="$HERE/python/bin/python3"
 CLIENT="$HERE/usr/bin/freefall-linux"
+UI="$HERE/usr/bin/freefall-linux-ui"
 export PYTHONNOUSERSITE=1
 
 brain() {
@@ -55,9 +61,23 @@ need_pipewire() {
 case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
+  ui) shift; need_pipewire; exec "$UI" "$@" ;;
 esac
 
 need_pipewire
+# A desktop launch (no terminal: the AppImage's desktop entry, a file manager
+# double click) opens the UI when it is built in; a terminal keeps the
+# command line client unless FREEFALL_UI=1 asks for the UI.
+if [ -x "$UI" ]; then
+  case "${FREEFALL_UI:-auto}" in
+    1 | ui) exec "$UI" "$@" ;;
+    auto)
+      if [ ! -t 0 ] && [ ! -t 1 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+        exec "$UI" "$@"
+      fi
+      ;;
+  esac
+fi
 
 # Only the token made below proves a brain; never one from the environment.
 unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN

@@ -38,6 +38,8 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     function cargo {
         $global:LASTEXITCODE = 0
         $exe = Join-Path $env:CHECKOUT 'clients\target\release\freefall-windows.exe'
+        Copy-Item -LiteralPath $env:FAKE_CLIENT -Destination $exe
+        Copy-Item -LiteralPath $env:FAKE_CLIENT -Destination (Join-Path $env:CHECKOUT 'clients\target\release\freefall-windows-ui.exe')
         @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
             ConvertTo-Json -Compress
     }
@@ -54,7 +56,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     subprocess.run(
         [shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
         cwd=tmp_path,
-        env={**os.environ, "CHECKOUT": str(root)},
+        env={**os.environ, "CHECKOUT": str(root), "FAKE_CLIENT": str(exe)},
         check=True,
         timeout=30,
     )

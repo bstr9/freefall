@@ -84,7 +84,7 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 /// Windows lists windows topmost first. For the first visible window of
 /// this app instance, pick the display showing the largest part of it.
 /// On equal areas keep the earlier display (primary first).
-pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
+pub fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
     for window in windows.iter().filter(|w| w.owner == binding && w.on_screen) {
         let mut best = None;
         let mut area = 0.0;
@@ -321,6 +321,25 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         })
         .collect();
     (table, truncated)
+}
+
+/// Password (secure) fields of the bound target, as rects `[x, y, w, h]` in
+/// frame pixels: only their frames are kept, never their values, and nothing
+/// under a secure field is read. Used so no drawing lands over one.
+pub fn secure_field_rects(roots: &[AxNode], binding: TargetBinding) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    let mut stack: Vec<&AxNode> = roots.iter().rev().collect();
+    while let Some(n) = stack.pop() {
+        if n.owner != Some(binding) {
+            continue;
+        }
+        if n.secure {
+            out.push([n.rect[0] as f64, n.rect[1] as f64, n.rect[2] as f64, n.rect[3] as f64]);
+            continue; // nothing under a password field is read
+        }
+        stack.extend(n.children.iter().rev());
+    }
+    out
 }
 
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else

@@ -46,13 +46,14 @@ def good() -> dict:
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY)],
+        + [c("cBinBrain", BIN), c("cExe", BIN), c("cExeUi", BIN), c("cPy", PY)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
             f("fLic", "cLic", "LICENSE.txt"),
             f("fBinBrain", "cBinBrain", "ijkl.cmd|freefall-brain.cmd"),
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
+            f("fExeUi", "cExeUi", "qrst.exe|freefall-windows-ui.exe"),
             f("fPy", "cPy", "python.exe"),
         ],
         "Shortcut": [
@@ -81,7 +82,7 @@ def good() -> dict:
 def v020() -> dict:
     """What the published v0.2.0 MSI holds: no launchers, Shortcut, Dialog or CustomAction table."""
     t = good()
-    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain")]
+    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain", "fExeUi")]
     for name in ("Shortcut", "Dialog", "CustomAction"):
         del t[name]
     t["InstallUISequence"] = [{"Action": "CostFinalize"}, {"Action": "ExecuteAction"}]
@@ -114,7 +115,8 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["File"].pop(0), "no freefall.cmd"),
         # The brain launcher in the top folder only: not found by name on PATH.
         (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
-        (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
+        (lambda t: t["File"].pop(6), "brain\\python\\python.exe"),
+        (lambda t: t["File"].pop(5), "no bin\\freefall-windows-ui.exe"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
         (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
@@ -322,6 +324,7 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     flags = re.search(r'\$env:RUSTFLAGS = "([^"]*)"', script).group(1)
     assert "-C target-feature=+crt-static" in flags
     copied = script.index('-Destination (Join-Path $Stage "bin")')
-    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
+    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\$ClientExe")')
     assert copied < check < script.index("4/4 MSI")
+    assert 'foreach ($ClientExe in @("freefall-windows.exe", "freefall-windows-ui.exe"))' in script
     assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]

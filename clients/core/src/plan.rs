@@ -27,6 +27,19 @@ impl Mapping {
             self.region[1] + (py as f64 + 0.5) * sy,
         ))
     }
+    /// Map a fractional frame pixel (pixel corner at its integer coordinate)
+    /// to global points: used by ink, rectangles and sizes.
+    pub fn edge_to_global(&self, px: f64, py: f64) -> (f64, f64) {
+        let [w, h] = self.frame;
+        let sx = self.region[2] / w.max(1) as f64;
+        let sy = self.region[3] / h.max(1) as f64;
+        (self.region[0] + px * sx, self.region[1] + py * sy)
+    }
+    /// Scale factors for a length in frame pixels to global points.
+    pub fn scale(&self) -> (f64, f64) {
+        let [w, h] = self.frame;
+        (self.region[2] / w.max(1) as f64, self.region[3] / h.max(1) as f64)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,7 +251,13 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         | Line::TypeElement { .. }
         | Line::FocusElement { .. }
         | Line::Open { .. }
-        | Line::NoInput { .. } => vec![],
+        | Line::NoInput { .. }
+        | Line::ShowPoint { .. }
+        | Line::ShowPointElement { .. }
+        | Line::ShowCircle { .. }
+        | Line::ShowArrow { .. }
+        | Line::ShowHighlight { .. }
+        | Line::ShowClear => vec![],
     })
 }
 

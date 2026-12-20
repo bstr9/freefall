@@ -27,7 +27,7 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     client = tmp_path / "clients/target/release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(pe(["KERNEL32.dll"]))  # a client the import check passes
-    env = dict(os.environ, CARGO_OUTCOME=outcome)
+    env = dict(os.environ, CARGO_OUTCOME=outcome, FAKE_CLIENT=str(client))
     if original is None:
         env.pop("RUSTFLAGS", None)
     else:
@@ -41,6 +41,8 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
         if ($env:CARGO_OUTCOME -eq 'throw') { throw 'cannot start cargo' }
         $global:LASTEXITCODE = if ($env:CARGO_OUTCOME -eq 'failure') { 1 } else { 0 }
         $exe = Join-Path (Get-Location) 'clients\target\release\freefall-windows.exe'
+        Copy-Item -LiteralPath $env:FAKE_CLIENT -Destination $exe
+        Copy-Item -LiteralPath $env:FAKE_CLIENT -Destination (Join-Path (Get-Location) 'clients\target\release\freefall-windows-ui.exe')
         @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
             ConvertTo-Json -Compress
     }

@@ -172,6 +172,16 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
         .collect()
 }
 
+/// The bound app's topmost top-level window to bring to the foreground: the
+/// first visible, uncloaked window of its process (Store app frames are
+/// attributed to the app's own pid), with whether it is minimized and must be
+/// restored first. None when the app has no such window on screen.
+pub fn focus_window(raws: &[RawWindow], binding: TargetBinding) -> Option<(isize, bool)> {
+    raws.iter()
+        .find(|w| w.visible && !w.cloaked && owner(w).0 == binding.pid)
+        .map(|w| (w.hwnd, w.iconic))
+}
+
 /// The first non-null window of `candidates` (focus, caret, active), else
 /// `fallback` (the target's topmost window). Background keys go there.
 pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
@@ -622,6 +632,35 @@ mod tests {
             paint_order(&list, me),
             vec![(4, [4.0, 0.0, 10.0, 10.0]), (1, [1.0, 0.0, 10.0, 10.0])]
         );
+    }
+
+    #[test]
+    fn focus_window_picks_the_topmost_visible_window_of_the_bound_app() {
+        let me = TargetBinding { pid: 10, start_time: 1 };
+        let other = TargetBinding { pid: 11, start_time: 1 };
+        let mut cloaked = raw(3, 10, [0, 0, 100, 100]);
+        cloaked.cloaked = true;
+        let mut hidden = raw(4, 10, [0, 0, 100, 100]);
+        hidden.visible = false;
+        let mut minimized = raw(5, 10, [0, 0, 100, 100]);
+        minimized.iconic = true;
+        let raws = [
+            raw(6, 11, [0, 0, 10, 10]),
+            cloaked,
+            hidden,
+            raw(2, 10, [0, 0, 100, 100]),
+            minimized.clone(),
+        ];
+        assert_eq!(focus_window(&raws, me), Some((2, false)));
+        // A minimized window is still the one to restore.
+        let only_min = [raw(6, 11, [0, 0, 10, 10]), minimized];
+        assert_eq!(focus_window(&only_min, me), Some((5, true)));
+        assert_eq!(
+            focus_window(&[raw(6, 11, [0, 0, 10, 10])], me),
+            None,
+            "no window of the target"
+        );
+        let _ = other;
     }
 
     #[test]

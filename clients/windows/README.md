@@ -6,7 +6,8 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|drive|guide] [--private APP] [--seconds N]
+                 [--yes] [--drive-consent]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -26,6 +27,13 @@ matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
+
+`freefall-windows-ui` opens the desktop UI (popover, companion overlay, tray,
+full `draw` capability, Settings with model and key): the same support matrix
+as the CLI, plus the UI described in `clients/README.md` ("Desktop UI"). It is
+built and shipped by the same MSI staging as `freefall-windows` in `bin\`
+(see `build-msi.ps1`); the Start menu entry starts it, and it starts the
+bundled brain with the Settings chosen in the UI.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
@@ -67,9 +75,15 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
+Drive mode moves the real mouse and keyboard. Every run asks a fresh yes in
+the terminal (type `drive` and Enter) before anything is captured, sent or
+posted; `--drive-consent` accepts on the command line. The answer is not
+remembered. With `--private APP` every drive point and key stays on the
+target; full screen is allowed too. The brain only grants Drive to the app
+that started its brain: the Windows client starts its own bundled brain when
+none answers, which makes the run the owner. A brain started by hand
+(`freefall-brain.cmd`) ignores the client's drive request unless its config
+has `drive_allowed = true`. The drive fixes above are tested with fakes on
 any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
 a real desktop yet.
 

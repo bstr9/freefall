@@ -31,6 +31,12 @@ allow = [
   "Unlicense",
   # Independent JPEG Group License, permissive (FSF free); jpeg-encoder, Linux client.
   "IJG",
+  # Desktop UI (clients/ui: egui/eframe, tray-icon, global-hotkey and their
+  # transitive crates):
+  "BSL-1.0",   # Boost Software License (clipboard-win, error-code)
+  "ISC",       # libloading (GUI backend; OpenGL loader)
+  "Zlib",      # foldhash, slotmap, zlib-rs
+  "CC0-1.0",   # hexf-parse
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 

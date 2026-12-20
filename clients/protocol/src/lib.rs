@@ -36,8 +36,8 @@ pub mod ev {
     pub const MEMORY_SET: &str = "memory.set";
     pub const ROUTINES_SET: &str = "routines.set";
     pub const ANSWER_INSERT: &str = "answer.insert";
-    /// TODO(draw): drawing feedback (docs/draw.md); sent only by clients with
-    /// the `draw` capability, which this client does not have yet.
+    /// Drawing feedback (`draw.event`): sent by a client with the `draw`
+    /// capability when the user clears or dismisses a drawing or pauses it.
     pub const DRAW_EVENT: &str = "draw.event";
     // brain -> client
     pub const SESSION_CREATED: &str = "session.created";
@@ -96,8 +96,25 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
+/// Capabilities every session advertises: the element table asks for a
+/// bound target, `ax.query` for the frontmost app. The UI session
+/// (`freefall-ui`) adds `draw`, `draw.visible` (when the model may see the
+/// overlay), `live`, `voice.out` (spoken replies), and `routines` (its own
+/// saved-routine catalog). The headless CLI keeps the v1 overlay lines
+/// (`point`, `circle`, `arrow`, `highlight`, `clear`) and advertises none of
+/// them.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// The full drawing set (protocol `x-draw`): a session with a UI draws it.
+pub const CAPABILITY_DRAW: &str = "draw";
+/// The drawings are in the frames sent to the brain (`draw.visible`).
+pub const CAPABILITY_DRAW_VISIBLE: &str = "draw.visible";
+/// Always-on Live mode (voice and screen streamed to a live model).
+pub const CAPABILITY_LIVE: &str = "live";
+/// The client plays the brain's `voice_out` PCM16 frames.
+pub const CAPABILITY_VOICE_OUT: &str = "voice.out";
+/// The client owns local saved routines and accepts `routines.set`
+/// (protocol "Saved routines"): a UI session advertises it.
+pub const CAPABILITY_ROUTINES: &str = "routines";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -190,9 +207,17 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// False: the user's per-app notes are never sent to the model in this
+    /// session (only the app may turn them off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<bool>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// False: the user turned confirmations off in the app (only the owner
+    /// app may turn them off; the brain keeps asking before quit and close).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
     /// The owner proof of a client whose launcher started the brain: a
     /// fresh nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +360,9 @@ pub struct SessionCreated {
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    /// The brain accepts `routines.set` from this client (protocol `routines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routines: Option<bool>,
     /// The brain's speech-to-text spec. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
@@ -428,6 +456,14 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default)]
+    pub notes: Option<Value>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// A routine candidate to offer for review and explicit saving (Private
+    /// mode, successful user-started planner tasks only).
+    #[serde(default)]
+    pub routine: Option<crate::brain::RoutinePlan>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -441,6 +477,13 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    InkDraw(brain::InkDraw),
+    SafetyStarted(brain::SafetyEvent),
+    SafetyFinished(brain::SafetyEvent),
+    ClockReport(brain::ClockReport),
+    LiveState(brain::LiveState),
+    LiveTranscript(brain::LiveTranscript),
+    LiveActivity(brain::LiveActivity),
     Other(String),
 }
 
@@ -469,6 +512,13 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
+            ev::CLOCK_REPORT => BrainEvent::ClockReport(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -523,9 +573,21 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
-        assert_eq!(
+        assert!(matches!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
-            BrainEvent::Other("clock.report".into())
-        );
+            BrainEvent::ClockReport(c) if c.cmd_id == "c"
+        ));
+        assert!(matches!(
+            BrainEvent::parse(r#"{"type":"live.state","data":{"on":true}}"#).unwrap(),
+            BrainEvent::LiveState(ref l) if l.on
+        ));
+        assert!(matches!(
+            BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"user","text":"hi"}}"#).unwrap(),
+            BrainEvent::LiveTranscript(ref t) if t.text == "hi"
+        ));
+        assert!(matches!(
+            BrainEvent::parse(r#"{"type":"live.activity","data":{"who":"agent","active":true}}"#).unwrap(),
+            BrainEvent::LiveActivity(ref a) if a.active
+        ));
     }
 }

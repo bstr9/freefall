@@ -7,7 +7,9 @@
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
 //! open "App or folder"
-//! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
+//! inspect/say/done/note/task ...   (no input: acknowledged as noop)
+//! point X Y ["label"] | point #N ["label"]     circle X Y R    arrow X1 Y1 X2 Y2
+//! highlight X Y W H    clear                  (shown on the overlay, never input)
 //! ```
 //!
 //! The brain strips bullets, backticks and `click(...)` brackets, then sends
@@ -15,11 +17,13 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! The full drawing set (`x-draw`: box, ellipse, line, stroke, step, label,
+//! card, text, pen, marker, erase, answer) is parsed by the Rust brain's own
+//! line grammar (`freefall-lines`, the same parser the brain uses) and placed,
+//! checked and drawn by the UI client's `draw` capability (`crate::draw` and
+//! `clients/ui`). This module keeps the stable v1 overlay lines (`point`,
+//! bare `circle`/`arrow`/`highlight`, `clear`) for headless clients, which do
+//! not send the `draw` capability.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -86,10 +90,42 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// say, done, note, task, inspect, point: nothing is posted.
+    /// say, done, note, task, inspect: nothing is posted.
     NoInput {
         verb: String,
     },
+    /// Guide and overlay lines (protocol `x-draw` v1 ink lines): shown on the
+    /// overlay, never posted as input. Coordinates are frame pixels.
+    ShowPoint {
+        x: i64,
+        y: i64,
+        label: Option<String>,
+    },
+    ShowPointElement {
+        n: u32,
+        label: Option<String>,
+    },
+    ShowCircle {
+        x: i64,
+        y: i64,
+        r: i64,
+        label: Option<String>,
+    },
+    ShowArrow {
+        x1: i64,
+        y1: i64,
+        x2: i64,
+        y2: i64,
+        label: Option<String>,
+    },
+    ShowHighlight {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        label: Option<String>,
+    },
+    ShowClear,
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -114,7 +150,29 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(
+            self,
+            Line::NoInput { .. }
+                | Line::Wait { .. }
+                | Line::ShowPoint { .. }
+                | Line::ShowPointElement { .. }
+                | Line::ShowCircle { .. }
+                | Line::ShowArrow { .. }
+                | Line::ShowHighlight { .. }
+                | Line::ShowClear
+        )
+    }
+    /// A point or ink line shown on the overlay (never posts input).
+    pub fn is_show(&self) -> bool {
+        matches!(
+            self,
+            Line::ShowPoint { .. }
+                | Line::ShowPointElement { .. }
+                | Line::ShowCircle { .. }
+                | Line::ShowArrow { .. }
+                | Line::ShowHighlight { .. }
+                | Line::ShowClear
+        )
     }
 }
 
@@ -255,7 +313,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();
-    if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
+    if verb == "focus" || (matches!(verb, "press" | "click" | "type" | "point") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
     let quoted = rest.strip_prefix(':').unwrap_or(rest); // `type: "text"` is accepted too
@@ -335,15 +393,130 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
-        "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
+        // Overlay lines: the brain's v1 ink lines and `point` (Guide and
+        // marks). They never post input.
+        "point" => {
+            if int(toks.next()).is_err() {
+                // `point "instruction"`: the brain's pointer lane, never acted on here.
+                return Ok(Line::NoInput { verb: "point".into() });
+            }
+            let rest_nums = rest_after_nums(rest, 0);
+            let mut t = tokens(rest);
+            let x = int(t.next())?;
+            let y = int(t.next())?;
+            if x < 0 || y < 0 {
+                return Err("point outside the screenshot".into());
+            }
+            Line::ShowPoint {
+                x,
+                y,
+                label: optional_label(rest_after_nums(rest_nums, 2))?,
+            }
+        }
+        "circle" => {
+            let x = int(toks.next())?;
+            let y = int(toks.next())?;
+            let r = int(toks.next())?;
+            if x < 0 || y < 0 || r <= 0 {
+                return Err("circle needs X Y R".into());
+            }
+            Line::ShowCircle {
+                x,
+                y,
+                r,
+                label: optional_label(rest_after_nums(rest, 3))?,
+            }
+        }
+        "arrow" => {
+            let x1 = int(toks.next())?;
+            let y1 = int(toks.next())?;
+            let x2 = int(toks.next())?;
+            let y2 = int(toks.next())?;
+            if x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0 {
+                return Err("arrow outside the screenshot".into());
+            }
+            Line::ShowArrow {
+                x1,
+                y1,
+                x2,
+                y2,
+                label: optional_label(rest_after_nums(rest, 4))?,
+            }
+        }
+        "highlight" => {
+            let x = int(toks.next())?;
+            let y = int(toks.next())?;
+            let w = int(toks.next())?;
+            let h = int(toks.next())?;
+            if x < 0 || y < 0 || w <= 0 || h <= 0 {
+                return Err("highlight needs X Y W H".into());
+            }
+            Line::ShowHighlight {
+                x,
+                y,
+                w,
+                h,
+                label: optional_label(rest_after_nums(rest, 4))?,
+            }
+        }
+        "clear" => {
+            if toks.next().is_some() {
+                return Err("clear takes no arguments".into());
+            }
+            Line::ShowClear
+        }
+        "inspect" | "say" | "done" | "note" | "task" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
 }
 
-/// `press #N`, `click #N`, `type #N "text"`, `focus #N`.
+/// The text after the first `n` whitespace/comma-separated tokens of `rest`.
+fn rest_after_nums(rest: &str, n: usize) -> &str {
+    let mut idx = 0;
+    let bytes = rest.as_bytes();
+    for _ in 0..n {
+        while idx < bytes.len() && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b',') {
+            idx += 1;
+        }
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b',' {
+            idx += 1;
+        }
+    }
+    rest[idx..].trim()
+}
+
+/// An optional quoted or bare label after the coordinates.
+fn optional_label(rest: &str) -> Result<Option<String>, String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    if is_quoted(rest) {
+        let text = unquote(rest)?;
+        if text.chars().count() > 200 {
+            return Err("label too long".into());
+        }
+        return Ok(Some(text));
+    }
+    if rest.chars().count() > 200 {
+        return Err("label too long".into());
+    }
+    Ok(Some(rest.to_string()))
+}
+
+/// `press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`.
 fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
     let (n, tail) = element_id(rest)?;
+    if verb == "point" {
+        if right {
+            return Err("point #N takes an optional quoted label".into());
+        }
+        return Ok(Line::ShowPointElement {
+            n,
+            label: optional_label(tail)?,
+        });
+    }
     if verb == "type" {
         if !is_quoted(tail) {
             return Err("type #N needs quoted text".into());
@@ -461,6 +634,89 @@ mod tests {
             (r#"type "a" b"#, r#""a" b"#),
         ] {
             assert_eq!(parse(line).unwrap(), Line::Type { text: text.into() }, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_show_lines_and_never_posts_input() {
+        assert_eq!(
+            parse("point 640 360").unwrap(),
+            Line::ShowPoint {
+                x: 640,
+                y: 360,
+                label: None
+            }
+        );
+        assert_eq!(
+            parse(r#"point 640 360 "Search field""#).unwrap(),
+            Line::ShowPoint {
+                x: 640,
+                y: 360,
+                label: Some("Search field".into())
+            }
+        );
+        assert_eq!(
+            parse(r#"point #3 "Save""#).unwrap(),
+            Line::ShowPointElement {
+                n: 3,
+                label: Some("Save".into())
+            }
+        );
+        assert_eq!(
+            parse(r#"circle 100 200 30 "Look here""#).unwrap(),
+            Line::ShowCircle {
+                x: 100,
+                y: 200,
+                r: 30,
+                label: Some("Look here".into())
+            }
+        );
+        assert_eq!(
+            parse("arrow 1 2 30 40").unwrap(),
+            Line::ShowArrow {
+                x1: 1,
+                y1: 2,
+                x2: 30,
+                y2: 40,
+                label: None
+            }
+        );
+        assert_eq!(
+            parse(r#"highlight 10 20 100 50 "Area""#).unwrap(),
+            Line::ShowHighlight {
+                x: 10,
+                y: 20,
+                w: 100,
+                h: 50,
+                label: Some("Area".into())
+            }
+        );
+        assert_eq!(parse("clear").unwrap(), Line::ShowClear);
+        for line in [
+            "point 1 2",
+            "point #3",
+            "circle 1 2 3",
+            "arrow 1 2 3 4",
+            "highlight 1 2 3 4",
+            "clear",
+        ] {
+            let parsed = parse(line).unwrap();
+            assert!(parsed.is_show(), "{line}");
+            assert!(!parsed.posts_input(), "{line}");
+        }
+        // Pointer-lane instructions stay no-ops here, never errors.
+        assert_eq!(
+            parse(r#"point "Click the Apply button""#).unwrap(),
+            Line::NoInput { verb: "point".into() }
+        );
+        for bad in [
+            "circle 1 2 0",
+            "circle 1 2",
+            "arrow 1 2 3",
+            "highlight 1 2 0 4",
+            "clear now",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

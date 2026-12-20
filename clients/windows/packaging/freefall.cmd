@@ -8,6 +8,12 @@ setlocal EnableExtensions DisableDelayedExpansion
 title Freefall
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
+rem The desktop UI (tray icon, popover, companion overlay): when installed it
+rem starts the brain itself with the model, voice and key chosen in Settings.
+if exist "%HERE%bin\freefall-windows-ui.exe" (
+  start "" "%HERE%bin\freefall-windows-ui.exe"
+  exit /b 0
+)
 
 echo Windows preview: Freefall plans each task and shows what it would do.
 echo It does not click or type yet.

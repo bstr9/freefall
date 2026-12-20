@@ -17,8 +17,15 @@ path = "src/main.rs"
 name = "freefall-fixture"
 path = "src/bin/fixture.rs"
 
+# The desktop UI (popover + companion overlay + tray): the same client with
+# an egui front end (clients/ui).
+[[bin]]
+name = "freefall-windows-ui"
+path = "src/bin/freefall-ui.rs"
+
 [dependencies]
 freefall-client-core.workspace = true
+freefall-ui = { path = "../ui" }
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.

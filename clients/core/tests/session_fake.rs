@@ -1042,3 +1042,564 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+/// A draw-capable client (the UI): `session.create` carries `draw`, and a
+/// drawing line is placed, shown on the overlay and acknowledged with
+/// `via: overlay`; it never posts input.
+fn draw_session() -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.draw = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["confirmations"], json!(null), "confirmations default on");
+    (c, brain, handles)
+}
+
+#[test]
+fn the_draw_capability_advertises_draw_and_never_posts_input() {
+    let (mut c, mut brain, h) = draw_session();
+    // A capability without a UI does not advertise draw.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(None);
+    let mut plain = Client::new(ClientConfig::new("freefall-test/0.1"), client_end, backends);
+    let mut plain_brain = Brain(brain_end);
+    plain_brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    plain.start(Duration::from_secs(1)).unwrap();
+    let create = plain_brain.expect("session.create");
+    assert!(!create["capabilities"].as_array().unwrap().contains(&json!("draw")));
+
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": "box 100 100 200 100 \"Save\" @b keep", "frame_seq": 1},
+            {"cmd_id": "d2", "line": "answer \"## Steps\\n1. Open\"", "frame_seq": 1},
+            {"cmd_id": "d3", "line": "erase @b", "frame_seq": 1},
+            {"cmd_id": "d4", "line": "clear", "frame_seq": 1},
+            {"cmd_id": "d5", "line": "box 1270 790 50 50", "frame_seq": 1},
+        ]),
+    );
+    assert_eq!(results[0]["observed"]["via"], json!("overlay"), "{results:?}");
+    assert_eq!(results[1]["observed"]["via"], json!("overlay"));
+    assert_eq!(results[2]["observed"]["via"], json!("overlay"));
+    assert_eq!(results[3]["observed"]["via"], json!("overlay"));
+    assert_eq!(results[4]["ok"], json!(false));
+    assert!(h.posted.borrow().is_empty(), "drawings never post input");
+    let marks: Vec<_> = c.overlay.iter().map(|e| e.mark.clone()).collect();
+    assert!(
+        matches!(&marks[0], freefall_client_core::session::OverlayMark::Draw { spec, .. } if spec.id.as_deref() == Some("b"))
+    );
+    assert!(
+        matches!(&marks[1], freefall_client_core::session::OverlayMark::Draw { spec, .. } if spec.shape == freefall_client_core::draw::DrawShape::Answer)
+    );
+    assert!(matches!(&marks[2], freefall_client_core::session::OverlayMark::Erase { id } if id == "b"));
+    assert!(matches!(&marks[3], freefall_client_core::session::OverlayMark::Clear));
+    assert_eq!(c.done_lines.iter().filter(|l| l.ok).count(), 4);
+    // The board's limits and pause reach the brain as ordinary errors.
+    c.cfg.draw_paused = true;
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "p1", "line": "box 10 10 50 50", "frame_seq": 1}]),
+    );
+    assert_eq!(r[0]["error"], json!("draw_paused: the user turned drawing off"));
+    // `draw.event` names the drawings the user dismissed.
+    c.send_draw_event(
+        freefall_client_core::protocol::brain::DrawKind::Dismissed,
+        vec!["b".into()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        brain.expect("draw.event"),
+        json!({"kind": "dismissed", "ids": ["b"], "by": "user"})
+    );
+}
+
+#[test]
+fn a_client_without_draw_refuses_shape_lines_and_still_shows_the_v1_ones() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "g1", "line": "box 10 10 50 50", "frame_seq": 1},
+            {"cmd_id": "g2", "line": "circle 40 40 10", "frame_seq": 1},
+            {"cmd_id": "g3", "line": "circle 40 40 10 \"look\"", "frame_seq": 1},
+            {"cmd_id": "g4", "line": "arrow 1 1 30 30", "frame_seq": 1},
+            {"cmd_id": "g5", "line": "clear", "frame_seq": 1},
+        ]),
+    );
+    assert!(r[0]["error"].as_str().unwrap().contains("cannot draw"), "{r:?}");
+    assert_eq!(r[1]["observed"]["via"], json!("overlay"));
+    assert!(r[2]["error"].as_str().unwrap().contains("cannot draw"), "{r:?}");
+    assert_eq!(r[3]["observed"]["via"], json!("overlay"));
+    assert_eq!(r[4]["observed"]["via"], json!("overlay"));
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn drawings_never_cover_a_password_field() {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, handles) = fakes::backends(Some(APP));
+    // A password field in the target's frame (the fixture is 1280x800).
+    handles.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        title: Some("Password".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [600, 300, 200, 40],
+        secure: true,
+        ..Default::default()
+    });
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.draw = true;
+    cfg.mode = Mode::Guide;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let _ = &mut backends;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "s1", "line": "box 610 310 100 20", "frame_seq": 1},
+            {"cmd_id": "s2", "line": "box 10 10 50 50", "frame_seq": 1},
+        ]),
+    );
+    assert_eq!(
+        r[0]["error"],
+        json!("draw_secure_field: never drawn over a password field"),
+        "{r:?}"
+    );
+    assert_eq!(r[1]["observed"]["via"], json!("overlay"));
+}
+
+#[test]
+fn one_escape_clears_the_drawings_and_tells_the_brain() {
+    let (mut c, mut brain, _h) = draw_session();
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "box 100 100 200 100 @go keep", "frame_seq": 1}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true));
+    c.overlay.clear();
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    // One Esc: the drawings go and the brain hears `cleared`; not a stop.
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert!(c.draw.items.is_empty());
+    assert!(
+        c.overlay
+            .iter()
+            .any(|e| e.mark == freefall_client_core::session::OverlayMark::Clear)
+    );
+    assert_eq!(
+        brain.expect("draw.event"),
+        json!({"kind": "cleared", "ids": ["go"], "by": "user"})
+    );
+    // A second Esc within the window still stops everything.
+    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::KillAll);
+    brain.expect("computer.input.nack");
+
+    // Dismissing a drawing by click tells the brain and the overlay.
+    let (mut c, mut brain, _h) = draw_session();
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "box 100 100 200 100 @go", "frame_seq": 1}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true));
+    let id = c.draw.items[0].id.clone();
+    assert!(c.dismiss_drawing(&id, true).is_some());
+    assert_eq!(
+        brain.expect("draw.event"),
+        json!({"kind": "dismissed", "ids": ["go"], "by": "user"})
+    );
+    assert!(matches!(
+        c.overlay.last().map(|e| &e.mark),
+        Some(freefall_client_core::session::OverlayMark::Erase { id: got }) if got == &id
+    ));
+    // Turning drawing off clears it and tells the brain paused; on -> resumed.
+    c.set_drawing_paused(true).unwrap();
+    assert_eq!(brain.expect("draw.event"), json!({"kind": "paused", "by": "user"}));
+    c.set_drawing_paused(false).unwrap();
+    assert_eq!(brain.expect("draw.event"), json!({"kind": "resumed", "by": "user"}));
+}
+
+#[test]
+fn push_to_talk_sends_audio_in_frames_and_ends_with_the_pointer() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    // 40 ms of 24 kHz mono PCM16: 960 samples, 1920 bytes.
+    let pcm = vec![0x10u8; 960 * 2];
+    c.send_audio(&pcm).unwrap();
+    let (kind, data) = brain.next();
+    assert_eq!(kind, "media");
+    assert_eq!(data["kind"], json!(2), "audio_in media frame");
+    // Empty chunks send nothing; the end event carries the pointer.
+    c.send_audio(&[]).unwrap();
+    assert!(brain.idle());
+    c.send_audio_end(Some(Point { x: 12.0, y: 34.0 })).unwrap();
+    assert_eq!(
+        brain.expect("input.audio.end"),
+        json!({"pointer": {"x": 12.0, "y": 34.0}})
+    );
+    // No pointer: the event is an empty object.
+    c.send_audio_end(None).unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({}));
+    // A stopped session sends no audio.
+    c.user_stop().unwrap();
+    brain.expect("computer.input.nack");
+    c.send_audio(&pcm).unwrap();
+    assert!(brain.idle());
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn typing_the_answer_and_replaying_a_task_are_client_events() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.insert_answer("The meeting is at 3 pm.").unwrap();
+    assert_eq!(
+        brain.expect("answer.insert"),
+        json!({"text": "The meeting is at 3 pm."})
+    );
+    c.activate_task("s_1/7").unwrap();
+    assert_eq!(brain.expect("task.activate"), json!({"task_id": 7}));
+    c.activate_task("s_1/abc").unwrap();
+    assert_eq!(brain.expect("task.activate"), json!({"task_id": "abc"}));
+}
+
+#[test]
+fn live_mode_advertises_live_and_voice_out_and_plays_voice_frames() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.live = true;
+    cfg.voice_out = true;
+    cfg.draw = true;
+    cfg.draw_visible = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    let caps: Vec<&str> = create["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for want in ["draw", "draw.visible", "live", "voice.out"] {
+        assert!(caps.contains(&want), "capability {want} in {caps:?}");
+    }
+    // live.start with the provider and speak flag.
+    c.start_live(Some("fake-live:demo".into()), true).unwrap();
+    assert_eq!(
+        brain.expect("live.start"),
+        json!({"provider": "fake-live:demo", "speak": true})
+    );
+    // A voice_out media frame arrives (PCM16 24 kHz mono) and is queued for playback.
+    brain
+        .0
+        .send_binary(freefall_client_core::media::encode(
+            freefall_client_core::media::MediaKind::VoiceOut,
+            1.0,
+            1,
+            &[1u8, 2, 3, 4],
+        ))
+        .unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    let voice = c.take_voice();
+    assert_eq!(voice, vec![vec![1u8, 2, 3, 4]]);
+    assert!(c.take_voice().is_empty(), "drained");
+    // Screen frames (kind 1) are not voice.
+    brain
+        .0
+        .send_binary(freefall_client_core::media::encode(
+            freefall_client_core::media::MediaKind::ScreenFrame,
+            1.0,
+            2,
+            b"jpeg",
+        ))
+        .unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    assert!(c.take_voice().is_empty());
+    // live.stop and memory.set.
+    c.stop_live().unwrap();
+    assert_eq!(brain.expect("live.stop"), json!({}));
+    c.set_memory("Recent tasks (newest first): open mail").unwrap();
+    assert_eq!(
+        brain.expect("memory.set"),
+        json!({"text": "Recent tasks (newest first): open mail"})
+    );
+    // live.state / live.transcript / live.activity parse as typed events.
+    brain.say(
+        "live.state",
+        json!({"on": true, "provider": "fake-live:demo", "fps": 2.0}),
+    );
+    let ev = c.pump(T).unwrap().unwrap();
+    assert!(
+        matches!(ev, freefall_client_core::protocol::BrainEvent::LiveState(ref l) if l.on && l.fps == Some(2.0)),
+        "{ev:?}"
+    );
+    brain.say(
+        "live.transcript",
+        json!({"role": "user", "text": "hello", "final": true}),
+    );
+    let ev = c.pump(T).unwrap().unwrap();
+    assert!(
+        matches!(ev, freefall_client_core::protocol::BrainEvent::LiveTranscript(ref t) if t.text == "hello" && t.is_final == Some(true)),
+        "{ev:?}"
+    );
+    brain.say(
+        "live.activity",
+        json!({"who": "agent", "active": false, "interrupted": true}),
+    );
+    let ev = c.pump(T).unwrap().unwrap();
+    assert!(
+        matches!(ev, freefall_client_core::protocol::BrainEvent::LiveActivity(ref a) if !a.active && a.interrupted == Some(true)),
+        "{ev:?}"
+    );
+}
+
+fn routine_plan() -> Value {
+    json!({
+        "request": "search for Jev",
+        "target": "FixtureApp",
+        "steps": [
+            {"action": "type", "role": "AXSearchField", "label": "Search", "word": 2},
+            {"action": "press", "role": "AXButton", "label": "Go"}
+        ]
+    })
+}
+
+fn routine_session(advertised: bool, private: bool, mode: Mode) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(private.then_some(APP));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = mode;
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    cfg.routines = true;
+    cfg.routines_catalog = vec![
+        freefall_client_core::routines::validate("weekly report", &serde_json::from_value(routine_plan()).unwrap())
+            .unwrap(),
+    ];
+    let mut brain = Brain(brain_end);
+    let created = if advertised {
+        json!({"session": "s_1", "brain": "freefall/0.2", "routines": true})
+    } else {
+        json!({"session": "s_1", "brain": "freefall/0.2"})
+    };
+    brain.say("session.created", created);
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    (c, brain, handles)
+}
+
+#[test]
+fn saved_routines_are_advertised_and_sent_only_after_session_created_says_yes() {
+    // Advertised: `session.create` names the capability, then `routines.set`
+    // carries the catalog right after `session.created`.
+    let (mut c, mut brain, _h) = routine_session(true, true, Mode::DryRun);
+    assert_eq!(brain.expect("session.create")["capabilities"][2], json!("routines"));
+    let sent = brain.expect("routines.set");
+    assert_eq!(sent["routines"][0]["name"], json!("weekly report"));
+    assert_eq!(sent["routines"][0]["plan"]["steps"][0]["word"], json!(2));
+    assert!(c.routines_advertised());
+    // Replacing the catalog sends the new list; empty clears it.
+    c.set_routines(Vec::new()).unwrap();
+    assert_eq!(brain.expect("routines.set"), json!({"routines": []}));
+    // The explicit Run button sets routine_only and never becomes a prompt.
+    c.send_routine_text("weekly report").unwrap();
+    assert_eq!(
+        brain.expect("input.text.append"),
+        json!({"text": "run weekly report", "routine_only": true})
+    );
+    // Pressing Esc twice is the stop path, not a routine.
+    c.user_stop().unwrap();
+    assert!(brain.expect("computer.input.nack").is_object());
+    // A replay (task.activate) clears nothing wrongly and sends no routine.
+    c.activate_task("s_1/3").unwrap();
+    assert_eq!(brain.expect("task.activate"), json!({"task_id": 3}));
+
+    // Not advertised: no `routines.set`, and an update is refused locally.
+    let (mut c2, mut brain2, _h) = routine_session(false, true, Mode::DryRun);
+    let create2 = brain2.expect("session.create");
+    assert!(create2["capabilities"].as_array().unwrap().contains(&json!("routines")));
+    assert!(!c2.routines_advertised());
+    assert!(brain2.idle(), "no routines.set without session.created.routines");
+    assert!(!c2.set_routines(Vec::new()).unwrap());
+    assert!(brain2.idle());
+    assert_eq!(c2.routine_candidate(), None);
+}
+
+#[test]
+fn a_routine_candidate_is_only_offered_for_a_done_user_task_in_private_mode() {
+    // Private mode + routines advertised: a done user task with a candidate
+    // surfaces it; the first `active` marks the user's own request.
+    let (mut c, mut brain, _h) = routine_session(true, true, Mode::DryRun);
+    brain.expect("session.create");
+    brain.expect("routines.set");
+    c.send_text("search for Jev").unwrap();
+    assert_eq!(brain.expect("input.text.append"), json!({"text": "search for Jev"}));
+    brain.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "active", "title": "search for Jev", "origin": "user"}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(c.routine_candidate(), None);
+    brain.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "done", "title": "search for Jev", "origin": "user", "routine": routine_plan()}),
+    );
+    c.pump(T).unwrap();
+    assert!(c.routine_candidate().is_some(), "a done user task offers its candidate");
+    // Any later update clears it; a replay request is not a user task.
+    brain.say(
+        "task.updated",
+        json!({"task_id": 2, "state": "active", "title": "replayed"}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(c.routine_candidate(), None);
+    brain.say(
+        "task.updated",
+        json!({"task_id": 2, "state": "done", "title": "replayed", "routine": routine_plan()}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        c.routine_candidate(),
+        None,
+        "a task the user did not start never offers a routine"
+    );
+    // A model-added task (no matching user request) never offers one either.
+    c.activate_task("s_1/9").unwrap();
+    brain.expect("task.activate");
+    brain.say(
+        "task.updated",
+        json!({"task_id": 9, "state": "done", "title": "model task", "origin": "model", "routine": routine_plan()}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(c.routine_candidate(), None);
+
+    // Full-screen: no candidate even for a user task.
+    let (mut c3, mut brain3, _h) = routine_session(true, false, Mode::DryRun);
+    brain3.expect("session.create");
+    brain3.expect("routines.set");
+    c3.send_text("search for Jev").unwrap();
+    brain3.expect("input.text.append");
+    brain3.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "active", "title": "search for Jev"}),
+    );
+    c3.pump(T).unwrap();
+    brain3.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "done", "title": "search for Jev", "routine": routine_plan()}),
+    );
+    c3.pump(T).unwrap();
+    assert_eq!(c3.routine_candidate(), None, "full-screen sessions never save routines");
+
+    // Guide never offers a routine.
+    let (mut c4, mut brain4, _h) = routine_session(true, true, Mode::Guide);
+    brain4.expect("session.create");
+    brain4.expect("routines.set");
+    c4.send_text("explain this").unwrap();
+    brain4.expect("input.text.append");
+    brain4.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "active", "title": "explain this"}),
+    );
+    c4.pump(T).unwrap();
+    brain4.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "done", "title": "explain this", "routine": routine_plan()}),
+    );
+    c4.pump(T).unwrap();
+    assert_eq!(c4.routine_candidate(), None);
+}
+
+#[test]
+fn app_notes_off_and_the_confirmation_countdown_cap_reach_the_wire() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.app_notes = false;
+    cfg.confirm_countdown_s = Some(3.0);
+    cfg.confirm = ConfirmPolicy::Ask;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["app_notes"], json!(false));
+    // Default (on): the field is absent.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.app_notes = true;
+    let mut brain2 = Brain(brain_end);
+    brain2.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c2 = Client::new(cfg, client_end, backends);
+    c2.start(Duration::from_secs(1)).unwrap();
+    let create2 = brain2.expect("session.create");
+    assert!(create2.get("app_notes").is_none());
+
+    // A 60 s brain countdown is capped to the Settings 3 s and times out as no.
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    let pending = c.pending_confirm().unwrap().clone();
+    assert_eq!(pending.countdown_s, 3.0, "the Settings cap wins over the brain's 60 s");
+    assert!((pending.remaining - 3.0).abs() < 0.2, "{}", pending.remaining);
+    c.send_state(vec![], Point { x: 0.0, y: 0.0 }, None).unwrap();
+    brain.expect("client.state");
+    std::thread::sleep(Duration::from_millis(3200));
+    assert!(c.pending_confirm().is_none(), "expired after the capped wait");
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+}

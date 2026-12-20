@@ -204,6 +204,22 @@ pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>)
     )
 }
 
+/// Who receives per-app notes: the planner only (they go into its prompt),
+/// named as in [`recipients`]; None when they stay on this computer.
+pub fn notes_recipient(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    created.provider.as_deref().and_then(|p| recipient(p, base_url))
+}
+
+/// Per-app notes (Settings and the first-run text), in plain words.
+pub fn app_notes_line(recipient: Option<&str>) -> String {
+    match recipient {
+        None => "Notes for one app stay on this computer: the model you picked runs here.".into(),
+        Some(r) => format!(
+            "Notes for one app go to {r} with requests while that app is the one Freefall works in or the one in front."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +234,7 @@ mod tests {
             brain: "freefall/0.2".into(),
             provider: Some(provider.into()),
             decider: Some(decider.into()),
+            routines: None,
             stt: Some(stt.into()),
             voice_local: Some(voice_local),
             owner_proof: None,

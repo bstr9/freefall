@@ -15,9 +15,19 @@ validates against the schema; binary frames carry media with a 13-byte header
   Swift type) and `examples`.
 - `x-media`, `x-modes` (`dry-run` is the default), `x-capabilities`,
   `x-client-errors` and `x-observed-via`: the enumerations clients share.
+- `x-media` kind 2 (`audio_in`, client-to-brain PCM16 24 kHz mono): push to
+  talk chunks, 40 ms each; `input.audio.end` (with an optional `pointer`)
+  tells the brain to transcribe what arrived and where the pointer was.
+- `x-live`: Live mode (`live.start` with an optional `provider` and `speak`,
+  `live.stop`; the brain answers `live.state`, `live.transcript`,
+  `live.activity` and streams the agent voice as `voice_out` media frames
+  while the client sends `audio_in` continuously). Clients advertise `live`
+  and `voice.out`.
 - `x-draw`: drawing on screen (shapes, ink, the answer card): the lines, options,
-  limits and user controls. The macOS client implements it; Windows and Linux
-  are marked TODO there and do not send the `draw` capability yet.
+  limits and user controls. The macOS app and the Windows and Linux desktop UI
+  (`clients/ui`) implement it and advertise `draw`; the headless Windows and
+  Linux CLI clients keep the v1 overlay lines (`point`, bare `circle`, `arrow`,
+  `highlight`, `clear`) and do not send `draw`.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
@@ -85,3 +95,19 @@ confirmation and client acknowledgment. An unresolved step passes the
 original request and progress to the configured planner. A denial, a stop
 or an uncertain acknowledgment ends the run. Guide never acts. Clients
 without this capability keep the ordinary task flow.
+
+In the desktop UI (`clients/ui`), a session with a UI advertises `routines`
+and keeps its catalog in `~/.freefall/routines.json` (0600, folder 0700),
+validated like the brain's catalog (no coordinates, raw commands, field
+values or secrets; a type step names a one-based word of the original
+request). The catalog (`routines.set`) is sent only after consent, and only
+when `session.created.routines == true`. A `task.updated` candidate is
+offered for explicit saving only in Private mode for a done task the user
+started (never a replay, a model-added task, Guide or full-screen), and the
+Run button in the popover/Settings sends `run <name>` with `routine_only`.
+
+Per-app notes (`app_notes`): a client may set `session.create.app_notes =
+false` when the user turned notes off for that session; the brain then
+never puts any app's notes into the planner prompt. The desktop UI edits
+the same `~/.freefall/app-notes.json` the brain's `freefall notes` command
+reads, and shows who receives the notes in its Settings.
