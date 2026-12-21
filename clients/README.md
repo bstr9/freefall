@@ -133,6 +133,40 @@ any other client).
   text blanked, home shortened; never a request title, screen content or
   key). The bundled brain starter writes its output to
   `~/.freefall/brain.log` (rotated to `brain.1-3.log`, 0600).
+- **Models, keys and voice (macOS parity)**: Settings > Model has the
+  provider picker, the benchmark picks (`model_picks.json`: best overall,
+  best value, best local with their numbers), the Demo notice, and the
+  ChatGPT plan check (`codex login status`, with "Sign in with ChatGPT").
+  API keys are checked with one free request before they are saved to
+  `~/.freefall/keys.json` (0600, folder 0700; keys are never in
+  `ui-settings.json`, logs or arguments and go only to the brain this UI
+  starts as environment variables; `FREEFALL_APP_KEYS` marks them for the
+  brain). Settings > Voice has the speech-to-text language picker, the
+  on-device speech models (`freefall speech-model status|install|remove`:
+  Parakeet v3, Canary 180M Flash, Whisper Small/Turbo) with progress and
+  per-model Download/Remove, and spoken replies: engine (on this computer or
+  OpenAI cloud; falls back to the system voice without a key or on failure),
+  voice list (SAPI voices / `spd-say -L` / OpenAI voices), rate and
+  **Play a test reply**. Settings > General has Companion speed (careful to
+  fast); Settings > Safety has pointer tolerance (Sensitive / Standard /
+  Assistive, applied to the running session, Background keeps Standard).
+- **Updates (check, download, install)**: the tray menu and Settings >
+  Startup run `freefall update check --json` (opt-in daily or on demand),
+  then `update download` (signed manifest + SHA-256 verified by the brain,
+  progress shown), then install and restart: a Windows MSI runs with
+  `msiexec /i`; a Linux AppImage replaces itself and restarts; no task may be
+  running (`installGate`). The tray item follows the phase (Check / Download
+  / Restart to Install) and the daily check never downloads by itself.
+- **On-device speech fallback**: when the brain's speech-to-text and every
+  downloaded local model fail, an `audio` error carrying `speech_fallback`
+  makes the app transcribe its own copy of the push-to-talk recording on this
+  computer (Windows: built-in System.Speech recognition; Linux: a plain
+  message to pick a model) and send it as a spoken request
+  (`input.text.append` with `spoken: true`), never sending audio anywhere new.
+- **Onboarding**: five pages (what is sent and to whom with Private mode,
+  agent with the first-look dry run "scroll down" and key check,
+  permissions and stop keys, voice with a test reply, practice); the
+  consent screen of each session still comes before the first frame.
 - **Startup, keys and device**: Settings > Startup can open Freefall at login
   (Windows: `HKCU\...\Run`; Linux: `~/.config/autostart/freefall-ui.desktop`,
   launching `--hidden` so only the companion and tray start), check for a

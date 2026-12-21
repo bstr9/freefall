@@ -112,6 +112,7 @@ fn run_ui(a: Args, raw: Vec<String>, hidden: bool) -> i32 {
             open_session(spec, &url, owner_token, log)
         }),
         poll_pointer: Some(Box::new(x11_pointer)),
+        list_apps: Some(Box::new(running_apps)),
     };
     let initial = freefall_ui::InitialSettings {
         mode: a.mode,
@@ -191,4 +192,41 @@ fn x11_pointer() -> Option<(f64, f64)> {
             .and_then(|v| v.trim().parse::<f64>().ok())
     };
     Some((get("X")?, get("Y")?))
+}
+
+/// Running apps for the pickers: the WM_CLASS (or /proc comm) of every
+/// visible top-level X11 window, Freefall and the desktop shell left out.
+fn running_apps() -> Vec<String> {
+    let Ok(x) = freefall_linux::x11::X11::connect() else {
+        return Vec::new();
+    };
+    let me = std::process::id();
+    let mut out: Vec<String> = Vec::new();
+    for w in x.list() {
+        let Some(pid) = w.pid else { continue };
+        if pid == me || !w.viewable || w.hidden {
+            continue;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if comm.is_empty() || comm.starts_with("freefall") {
+            continue;
+        }
+        let name = x.window_class(w.id).unwrap_or(comm);
+        let lower = name.to_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "xvfb" | "mutter" | "gnome-shell" | "kwin_x11" | "kwin_wayland" | "xfwm4" | "openbox"
+            )
+            || out.iter().any(|n| n.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        out.push(name);
+    }
+    out.sort_by_key(|a| a.to_lowercase());
+    out
 }

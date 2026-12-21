@@ -338,11 +338,7 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
     while !brain.idle() {}
-    let esc = |t| UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
-        t,
-    };
+    let esc = |t| UserEvent::at(UserEventKind::KeyDown { escape: true }, 0, t);
     assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
     assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
     assert_eq!(
@@ -608,14 +604,12 @@ const CLICK: UserEvent = UserEvent {
     kind: UserEventKind::MouseDown,
     tag: 0,
     t: 1.0,
+    x: None,
+    y: None,
 };
 
 fn esc(t: f64) -> UserEvent {
-    UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
-        t,
-    }
+    UserEvent::at(UserEventKind::KeyDown { escape: true }, 0, t)
 }
 
 #[test]
@@ -1210,11 +1204,7 @@ fn one_escape_clears_the_drawings_and_tells_the_brain() {
     );
     assert_eq!(r[0]["ok"], json!(true));
     c.overlay.clear();
-    let esc = |t| UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
-        t,
-    };
+    let esc = |t| UserEvent::at(UserEventKind::KeyDown { escape: true }, 0, t);
     // One Esc: the drawings go and the brain hears `cleared`; not a stop.
     assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
     assert!(c.draw.items.is_empty());
@@ -1601,5 +1591,102 @@ fn app_notes_off_and_the_confirmation_countdown_cap_reach_the_wire() {
     assert_eq!(
         brain.expect("confirm.reply"),
         json!({"confirm_id": "k1", "approved": false})
+    );
+}
+
+#[test]
+fn the_pointer_tolerance_changes_takeover_on_the_running_session_and_spoken_requests_set_spoken() {
+    // Assistive tolerance: 3 moves in 0.5 s covering 48 points. Drift under
+    // 48 points is ignored; a deliberate move interrupts and NACKs the queue.
+    let (mut c, mut brain, _h) = drive_session();
+    c.set_pointer_tolerance(freefall_client_core::safety::PointerTolerance::Assistive);
+    // A command in flight (a wait) so the pointer motion counts as takeover.
+    brain.say("computer.commands", json!({"cmds": [cmd("c1", "wait 5000")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "the wait holds the queue");
+    let mv = |t: f64, x: f64, y: f64| UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t,
+        x: Some(x),
+        y: Some(y),
+    };
+    // Drift: three moves within 20 points: no interrupt, nothing NACKed.
+    assert_eq!(c.on_user_event(mv(1.0, 100.0, 100.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(mv(1.05, 110.0, 100.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(mv(1.1, 120.0, 100.0)).unwrap(), Decision::Ignore);
+    assert!(brain.idle());
+    // A deliberate move (60 points from the oldest in the window): interrupt.
+    assert_eq!(c.on_user_event(mv(1.2, 160.0, 100.0)).unwrap(), Decision::Interrupt);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+    // The interrupted wait's result follows the NACK.
+    assert_eq!(
+        brain.expect("computer.command.results")["results"][0]["error"],
+        json!("bad_command: interrupted by the user")
+    );
+    // A brain request with spoken:true is never combined with replay/routine_only;
+    // the client sends exactly {"text", "spoken": true}.
+    c.send_spoken("open the browser").unwrap();
+    assert_eq!(
+        brain.expect("input.text.append"),
+        json!({"text": "open the browser", "spoken": true})
+    );
+}
+
+fn private_routine_session() -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::DryRun;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    cfg.routines = true;
+    cfg.routines_catalog = vec![
+        freefall_client_core::routines::validate("weekly report", &serde_json::from_value(routine_plan()).unwrap())
+            .unwrap(),
+    ];
+    let mut brain = Brain(brain_end);
+    brain.say(
+        "session.created",
+        json!({"session": "s_1", "brain": "freefall/0.2", "routines": true}),
+    );
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    (c, brain, handles)
+}
+
+#[test]
+fn a_routine_candidate_survives_its_task_until_a_later_task_clears_it() {
+    let (mut c, mut brain, _h) = private_routine_session();
+    assert_eq!(brain.expect("session.create")["capabilities"][2], json!("routines"));
+    brain.expect("routines.set");
+    c.send_text("search for Jev").unwrap();
+    brain.expect("input.text.append");
+    brain.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "active", "title": "search for Jev", "origin": "user"}),
+    );
+    c.pump(T).unwrap();
+    brain.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "done", "title": "search for Jev", "origin": "user", "routine": routine_plan()}),
+    );
+    c.pump(T).unwrap();
+    assert!(c.routine_candidate().is_some());
+    // A plain queued task update (another task active) clears the finished one's candidate.
+    brain.say(
+        "task.updated",
+        json!({"task_id": 2, "state": "active", "title": "next switch"}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(c.routine_candidate(), None);
+    // A routine replay (`run weekly report`, routine_only) is still a user request.
+    c.send_routine_text("weekly report").unwrap();
+    assert_eq!(
+        brain.expect("input.text.append"),
+        json!({"text": "run weekly report", "routine_only": true})
     );
 }

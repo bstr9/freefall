@@ -140,6 +140,40 @@ impl RawWindow {
     }
 }
 
+/// Running apps for pickers (Private mode, per-app notes): the process image
+/// base names of the visible top-level windows, in the given order, without
+/// repeats (case-insensitive). `image(pid)` answers the process image path.
+pub fn running_apps(
+    raws: &[RawWindow],
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in raws {
+        if !r.on_screen() || r.tool {
+            continue;
+        }
+        if title(r.hwnd).trim().is_empty() {
+            continue;
+        }
+        let Some(path) = image(r.pid) else { continue };
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        let stem = name.trim_end_matches(".exe").trim_end_matches(".EXE");
+        if stem.is_empty()
+            || stem.eq_ignore_ascii_case("freefall-windows-ui")
+            || stem.eq_ignore_ascii_case("freefall-windows")
+            || stem.eq_ignore_ascii_case("explorer")
+        {
+            continue;
+        }
+        if !out.iter().any(|n| n.eq_ignore_ascii_case(stem)) {
+            out.push(stem.to_string());
+        }
+    }
+    out.sort_by_key(|a| a.to_lowercase());
+    out
+}
+
 /// Visible windows (not cloaked, not minimized) with their owning app
 /// instance; windows whose process start time cannot be read are left out
 /// (they can never match a binding). Order kept: topmost first.

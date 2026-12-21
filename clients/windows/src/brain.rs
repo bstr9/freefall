@@ -65,6 +65,15 @@ impl BrainOptions {
         for (name, value) in &self.env {
             cmd.env(name, value);
         }
+        // The app-supplied keys (names only; the values are the env vars
+        // above). The brain names the missing key as "Paste it in Settings >
+        // Models" and trusts those names as the app's key list.
+        if !self.env.is_empty() {
+            let mut names: Vec<&str> = self.env.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            cmd.env("FREEFALL_APP_KEYS", names.join(","));
+        }
     }
 }
 

@@ -61,6 +61,8 @@ pub struct SessionSpec {
     pub app_notes: bool,
     /// The Settings cap on the confirmation pill (1..=10 s), if any.
     pub confirm_countdown: Option<f64>,
+    /// How easily a pointer move counts as the user taking over.
+    pub pointer_tolerance: freefall_client_core::safety::PointerTolerance,
 }
 
 /// Messages from the session thread to the UI.
@@ -140,6 +142,8 @@ pub enum UiCmd {
     RunRoutine(String),
     /// The Settings cap on the confirmation pill changed (1..=10 s).
     SetConfirmCountdown(f64),
+    /// The Settings pointer tolerance changed.
+    SetPointerTolerance(freefall_client_core::safety::PointerTolerance),
     Shutdown,
 }
 
@@ -177,6 +181,7 @@ pub fn client_config(client_name: &str, spec: &SessionSpec) -> ClientConfig {
     cfg.routines_catalog = spec.routines.clone();
     cfg.app_notes = spec.app_notes;
     cfg.confirm_countdown_s = spec.confirm_countdown;
+    cfg.pointer_tolerance = spec.pointer_tolerance;
     cfg
 }
 
@@ -242,6 +247,19 @@ pub fn run_session(
     let mut overlay_seen = 0usize;
     let mut candidate_sent: Option<String> = None;
     let mut first_frame_sent = false;
+    // The push-to-talk recording since it began: kept so the app can
+    // transcribe its own copy when the brain answers `speech_fallback`
+    // (the brain's cap: 120 s at 24 kHz PCM16).
+    const MAX_FALLBACK_BYTES: usize = 120 * 24_000 * 2;
+    let mut talk_pcm: Vec<u8> = Vec::new();
+    let mut talk_sampled = false;
+    let mut talk_active = false;
+    // On-device speech fallback worker (Windows speech recognition): the
+    // brain's `error` with `speech_fallback` hands the app's own copy of the
+    // recording here; the transcript goes back as a spoken request.
+    let (fallback_tx, fallback_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let mut fallback_running = false;
+    let mut fallback_noticed = false;
     // The saved routines go to the brain only after consent (the catalog
     // holds the user's own requests), and only when the brain advertised
     // `routines` in `session.created`.
@@ -336,11 +354,25 @@ pub fn run_session(
                     }]));
                 }
                 Ok(UiCmd::Audio(pcm)) => {
-                    if started && let Err(e) = client.send_audio(&pcm) {
-                        send(UiMsg::Note(format!("audio: {e}")));
+                    if started {
+                        // A new push to talk starts a fresh recording for
+                        // the on-device fallback (the previous one is done).
+                        if !talk_active {
+                            talk_active = true;
+                            talk_pcm.clear();
+                            talk_sampled = false;
+                        }
+                        if talk_pcm.len() + pcm.len() <= MAX_FALLBACK_BYTES {
+                            talk_pcm.extend_from_slice(&pcm);
+                        }
+                        if let Err(e) = client.send_audio(&pcm) {
+                            send(UiMsg::Note(format!("audio: {e}")));
+                        }
                     }
                 }
                 Ok(UiCmd::AudioEnd { x, y }) => {
+                    talk_active = false;
+                    talk_sampled = !talk_pcm.is_empty();
                     if started
                         && let Err(e) = client.send_audio_end(Some(freefall_client_core::protocol::Point { x, y }))
                     {
@@ -386,6 +418,9 @@ pub fn run_session(
                 Ok(UiCmd::SetConfirmCountdown(secs)) => {
                     client.cfg.confirm_countdown_s = Some(secs);
                 }
+                Ok(UiCmd::SetPointerTolerance(tol)) => {
+                    client.set_pointer_tolerance(tol);
+                }
                 Ok(UiCmd::RunRoutine(name)) => {
                     if !started {
                         send(UiMsg::NeedsConsent(recipients.clone()));
@@ -424,9 +459,44 @@ pub fn run_session(
             send(UiMsg::Disconnected("stopped".into()));
             return;
         }
+        // A finished on-device transcript goes to the brain as a spoken
+        // request (`input.text.append` with spoken: true).
+        if let Ok(result) = fallback_rx.try_recv() {
+            fallback_running = false;
+            match result {
+                Ok(text) => {
+                    client.resume_input();
+                    if let Err(e) = client.send_spoken(&text) {
+                        send(UiMsg::Note(format!("speech: {e}")));
+                    }
+                    send(UiMsg::Note(format!("heard: {text}")));
+                }
+                Err(why) => send(UiMsg::Note(format!("speech: {why}"))),
+            }
+            talk_pcm.clear();
+            talk_sampled = false;
+            talk_active = false;
+        }
         // Brain messages.
         match client.pump(Duration::from_millis(30)) {
             Ok(Some(ev)) => {
+                if let BrainEvent::Error(e) = &ev
+                    && e.speech_fallback == Some(true)
+                    && talk_sampled
+                    && !fallback_running
+                {
+                    fallback_running = true;
+                    if !fallback_noticed {
+                        fallback_noticed = true;
+                        send(UiMsg::Note(crate::fallback::NOTICE.into()));
+                    }
+                    let pcm = std::mem::take(&mut talk_pcm);
+                    let lang = spec.stt_language.clone().unwrap_or_default();
+                    let tx = fallback_tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::fallback::transcribe(&pcm, &lang));
+                    });
+                }
                 if let BrainEvent::ClockReport(c) = &ev {
                     send(UiMsg::Clock(c.clone()));
                 } else if let BrainEvent::TaskUpdated(t) = &ev {

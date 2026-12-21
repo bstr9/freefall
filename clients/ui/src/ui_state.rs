@@ -29,6 +29,116 @@ impl ConnectionStatus {
     }
 }
 
+/// One line of `freefall speech-model` output (install/status), ported from
+/// the macOS app's `SpeechModelState`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum SpeechModelState {
+    #[default]
+    Checking,
+    Unavailable,
+    Missing,
+    Ready,
+    Downloading(f64),
+    Failed(String),
+}
+
+impl SpeechModelState {
+    /// Parse one output line: "ready", "missing", "unavailable", "progress
+    /// 0.42", "error <why>" (None: not a state line).
+    pub fn parse(line: &str) -> Option<SpeechModelState> {
+        let mut parts = line.trim().splitn(2, ' ');
+        match parts.next()? {
+            "unavailable" => Some(SpeechModelState::Unavailable),
+            "missing" => Some(SpeechModelState::Missing),
+            "ready" => Some(SpeechModelState::Ready),
+            "progress" => {
+                let p: f64 = parts.next()?.parse().ok()?;
+                Some(SpeechModelState::Downloading(p.clamp(0.0, 1.0)))
+            }
+            "error" => Some(SpeechModelState::Failed(
+                parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("The speech model could not be installed.")
+                    .to_string(),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// The on-device speech models the brain can run, ported from the macOS
+/// app's `LocalSpeechModel` (src/freefall/audio/local_speech.py).
+pub struct SpeechModel {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub size: &'static str,
+    pub note: &'static str,
+}
+
+pub const SPEECH_MODELS: [SpeechModel; 4] = [
+    SpeechModel {
+        id: "parakeet:v3",
+        name: "Parakeet v3",
+        size: "670 MB",
+        note: "Recommended. Accurate and quick, 25 European languages.",
+    },
+    SpeechModel {
+        id: "canary:180m-flash",
+        name: "Canary 180M Flash",
+        size: "580 MB",
+        note: "Fastest, but misses more words. English, French, German or Spanish. Uses your system language by default.",
+    },
+    SpeechModel {
+        id: "whisper:small",
+        name: "Whisper Small",
+        size: "250 MB",
+        note: "Smallest, 99 languages. About 2 s a sentence on a slow CPU; weak on single words.",
+    },
+    SpeechModel {
+        id: "whisper:turbo",
+        name: "Whisper Turbo",
+        size: "1.1 GB",
+        note: "Accurate, 99 languages. Slow without a recent CPU: about 10 s a sentence. Uses up to 4 GB of memory.",
+    },
+];
+
+pub fn speech_model_named(id: &str) -> Option<&'static SpeechModel> {
+    SPEECH_MODELS.iter().find(|m| m.id == id.trim())
+}
+
+/// The update flow's visible phase, ported from the macOS app's
+/// `UpdateController.Phase`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    Available(crate::update::Offer),
+    Downloading(crate::update::Offer, u8),
+    Ready(crate::update::Offer),
+    Installing,
+}
+
+impl UpdatePhase {
+    pub fn menu_title(&self) -> String {
+        match self {
+            UpdatePhase::Idle => "Check for Updates…".into(),
+            UpdatePhase::Checking => "Checking for Updates…".into(),
+            UpdatePhase::Available(o) => format!("Download Freefall {}…", o.version),
+            UpdatePhase::Downloading(o, pct) => format!("Downloading Freefall {}… {pct}%", o.version),
+            UpdatePhase::Ready(o) => format!("Restart to Install Freefall {}…", o.version),
+            UpdatePhase::Installing => "Installing…".into(),
+        }
+    }
+    pub fn enabled(&self) -> bool {
+        !matches!(
+            self,
+            UpdatePhase::Checking | UpdatePhase::Downloading(..) | UpdatePhase::Installing
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusDot {
     Ok,
@@ -263,6 +373,21 @@ pub struct Settings {
     pub microphone: String,
     /// Check for a newer release once a day (asks GitHub, only tells you).
     pub update_daily: bool,
+    /// How easily a pointer move counts as the user taking over (Settings >
+    /// Safety): Sensitive / Standard / Assistive; Background keeps Standard.
+    pub pointer_tolerance: freefall_client_core::safety::PointerTolerance,
+    /// Companion flight speed: 0 careful .. 0.5 normal .. 1 fast.
+    pub companion_speed: f64,
+    /// Spoken replies engine: "system" (on this computer) or "openai" (cloud,
+    /// needs an OpenAI key; falls back to the system voice without one).
+    pub voice_engine_speech: String,
+    /// The chosen voice: a system voice id/name or an OpenAI voice name.
+    pub voice_name: String,
+    /// Speech rate 0..1 (0.5 normal).
+    pub voice_rate: f64,
+    /// Local speech-to-text model in use (`parakeet:v3`, `canary:180m-flash`,
+    /// `whisper:small`, `whisper:turbo`; empty: cloud/off as `stt` says).
+    pub speech_model: String,
 }
 
 impl Default for Settings {
@@ -298,9 +423,49 @@ impl Default for Settings {
             stop_shortcut: "control+shift+escape".into(),
             microphone: String::new(),
             update_daily: false,
+            pointer_tolerance: freefall_client_core::safety::PointerTolerance::Standard,
+            companion_speed: 0.5,
+            voice_engine_speech: "system".into(),
+            voice_name: String::new(),
+            voice_rate: 0.5,
+            speech_model: String::new(),
         }
     }
 }
+
+/// The speech rate (0..1) scaled the way `spd-say` takes it (-100..100),
+/// and the SAPI rate (-10..10) when `engine` is SAPI.
+pub fn spd_rate(rate: f64) -> i32 {
+    (((rate.clamp(0.0, 1.0) - 0.5) * 2.0) * 100.0).round() as i32
+}
+pub fn sapi_rate(rate: f64) -> i32 {
+    (((rate.clamp(0.0, 1.0) - 0.5) * 2.0) * 10.0).round() as i32
+}
+/// OpenAI TTS speed: 0.5 -> 1x, 0 -> 0.5x, 1 -> 2x.
+pub fn openai_speed(rate: f64) -> f64 {
+    2f64.powf((rate.clamp(0.0, 1.0) - 0.5) * 2.0)
+}
+/// The voices the cloud engine accepts (OpenAI TTS).
+pub const CLOUD_VOICES: [&str; 9] = [
+    "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer",
+];
+/// The model the cloud engine uses.
+pub const CLOUD_TTS_MODEL: &str = "gpt-4o-mini-tts";
+/// The speech-to-text languages the brain offers ("" = detect).
+pub const LANGUAGES: [(&str, &str); 12] = [
+    ("", "Detect automatically"),
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("pt", "Portuguese (Brazil)"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("zh", "Chinese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("ru", "Russian"),
+];
 
 /// Clamp a confirmation countdown to the Settings range (1..=10 s).
 pub fn clamp_countdown(n: i32) -> i32 {
@@ -312,9 +477,12 @@ pub fn clamp_countdown(n: i32) -> i32 {
 pub enum KeySource {
     /// No key: the model runs on this computer or needs none (Ollama, Demo).
     None,
-    /// A key was typed in Settings; it lives in this process only, and goes
-    /// only to the brain this UI starts, as an environment variable.
+    /// A key was typed in Settings this run (memory only), or is saved in
+    /// the UI's key store; it goes only to the brain this UI starts, as an
+    /// environment variable.
     Typed,
+    /// A key is saved in the UI's key store (`~/.freefall/keys.json`).
+    Saved,
     /// A key is in the environment under this variable (name only).
     Env(&'static str),
 }
@@ -422,6 +590,9 @@ impl AppState {
         if !self.api_key.value.is_empty() && self.api_key.vendor == vendor {
             return KeySource::Typed;
         }
+        if self.keys.get(&vendor).is_some() {
+            return KeySource::Saved;
+        }
         if let Some(env) = key_env_name(spec)
             && std::env::var(env).is_ok_and(|v| !v.is_empty())
         {
@@ -430,9 +601,18 @@ impl AppState {
         KeySource::None
     }
 
-    /// A model picked in Settings that needs a key and has none (typed or in
-    /// the environment): the popover offers Settings, like the macOS app's
-    /// "needs a real model" notice.
+    /// The demo model notice (macOS's `ModelChoice.demoNotice`): a scripted
+    /// model shows a plan but never clicks or types.
+    pub fn demo_notice(&self) -> Option<String> {
+        let spec = self.settings.provider_spec()?;
+        (vendor_of(spec).eq_ignore_ascii_case("fake")).then(|| {
+            "This is the Demo model. It is a scripted demo: it shows a plan and where it would act, but it never clicks or types. Pick a real model to get work done.".to_string()
+        })
+    }
+
+    /// A model picked in Settings that needs a key and has none (typed,
+    /// saved, or in the environment): the popover offers Settings, like the
+    /// macOS app's "needs a real model" notice.
     pub fn key_missing(&self) -> Option<String> {
         let spec = self.settings.provider_spec()?;
         if crate::ui_state::needs_no_key(spec) || self.key_source() != KeySource::None {
@@ -452,18 +632,58 @@ impl AppState {
     }
 
     /// Environment variables handed only to the brain this UI starts: the
-    /// typed key (for its vendor's variable) when there is one. Never logged.
+    /// selected model's key, the Live provider's key, and the OpenAI key
+    /// (speech-to-text and the safety checker when named), from the typed
+    /// key, the saved key store or the environment. A key typed for another
+    /// vendor never carries over. Never logged.
     pub fn brain_env(&self) -> Vec<(String, String)> {
-        if self.key_source() != KeySource::Typed {
-            return Vec::new();
+        let spec = self.settings.provider_spec().unwrap_or("");
+        let from_env = |env: &str| std::env::var(env).ok().filter(|v| !v.is_empty());
+        let mut store = self.keys.clone();
+        // The typed key (memory only, this run) wins over a saved key for
+        // the same vendor, but only when that vendor is one the brain needs:
+        // the selected provider, the Live provider, or OpenAI (speech and
+        // safety check).
+        let typed =
+            (!self.api_key.value.is_empty() && !self.api_key.vendor.is_empty()).then_some(self.api_key.vendor.as_str());
+        if let Some(vendor) = typed {
+            let provider_vendor = vendor_of(spec).to_ascii_lowercase();
+            let live_vendor = vendor_of(&self.settings.live_provider).to_ascii_lowercase();
+            let live_env_vendor = match live_vendor.as_str() {
+                "gemini-live" | "gemini" | "gemini-duplex" => "gemini",
+                "openai-realtime" | "realtime" | "openai" => "openai",
+                _ => "",
+            };
+            if vendor == provider_vendor || vendor == live_env_vendor || vendor == "openai" {
+                store.keys.insert(vendor.to_string(), self.api_key.value.clone());
+            }
         }
-        let Some(spec) = self.settings.provider_spec() else {
-            return Vec::new();
-        };
-        let Some(env) = key_env_name(spec) else {
-            return Vec::new();
-        };
-        vec![(env.to_string(), self.api_key.value.clone())]
+        crate::keys::brain_keys(spec, &self.settings.live_provider, &store, &from_env)
+    }
+
+    /// The openai key for the cloud voice (saved or environment).
+    pub fn openai_key(&self) -> Option<String> {
+        self.keys
+            .get("openai")
+            .map(str::to_string)
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|k| !k.is_empty()))
+    }
+
+    /// The model a provider starts on: the benchmark's safe best overall,
+    /// else the provider's default (the macOS app's `preselectedModel`).
+    pub fn preselected_model(&self, provider_name: &str) -> String {
+        let p = crate::keys::provider_by_name(provider_name);
+        let picks = crate::picks::ModelPicks::load();
+        if p.vendor == "ollama" {
+            return p.default_model.to_string();
+        }
+        picks.default_model(p.vendor, p.default_model)
+    }
+
+    /// "Use my ChatGPT plan": whether the Codex CLI is signed in with a
+    /// ChatGPT plan (cached). None until checked.
+    pub fn chatgpt_signed_in(&self) -> Option<bool> {
+        crate::gpt_plan::check()
     }
 }
 
@@ -569,6 +789,35 @@ pub struct AppState {
     pub mic_devices: Vec<String>,
     /// The launch-at-login note shown in Settings (applied by the platform).
     pub launch_note: Option<String>,
+    /// Saved API keys per vendor (the UI's key store; never in ui-settings).
+    pub keys: crate::keys::KeyStore,
+    /// The key check's progress or answer for the selected vendor.
+    pub key_check: Option<String>,
+    /// The keys are being checked in a background thread.
+    pub key_checking: bool,
+    /// The local speech model states (`speech-model` output, one at a time).
+    pub speech_states: std::collections::BTreeMap<String, SpeechModelState>,
+    pub speech_working: Option<String>,
+    pub speech_runtime: Option<String>,
+    pub speech_removal_error: Option<String>,
+    /// The update's current phase and the verified offer, if any.
+    pub update_phase: UpdatePhase,
+    /// The installed voices for the spoken-replies picker (id, label).
+    pub voices: Vec<(String, String)>,
+    /// Running apps for the Private-mode / notes pickers.
+    pub running_apps: Vec<String>,
+    /// Whether the on-device speech fallback was announced this session.
+    pub fallback_noticed: bool,
+    /// The last on-device fallback transcript (for the popover).
+    pub last_heard: Option<String>,
+    /// The app whose notes Remove is about to delete (asks first, as macOS does).
+    pub pending_remove_note: Option<String>,
+    /// The onboarding first-look result line (done, with time) or error.
+    pub first_look_done: Option<String>,
+    pub first_look_err: Option<String>,
+    /// Whether the brain's config sends per-app notes (`notes --json`'s
+    /// `enabled`); None until asked.
+    pub notes_enabled: Option<bool>,
     pub created: Option<SessionCreated>,
     now: f64,
     serial: u64,
@@ -620,6 +869,22 @@ impl AppState {
             update_note: None,
             mic_devices: Vec::new(),
             launch_note: None,
+            keys: crate::keys::KeyStore::default_store(),
+            key_check: None,
+            key_checking: false,
+            speech_states: std::collections::BTreeMap::new(),
+            speech_working: None,
+            speech_runtime: None,
+            speech_removal_error: None,
+            update_phase: UpdatePhase::Idle,
+            voices: Vec::new(),
+            running_apps: Vec::new(),
+            fallback_noticed: false,
+            last_heard: None,
+            pending_remove_note: None,
+            first_look_done: None,
+            first_look_err: None,
+            notes_enabled: None,
             created: None,
             now: 0.0,
             serial: 0,
@@ -1274,8 +1539,26 @@ mod tests {
         assert!(s.key_missing().is_none());
         s.settings.provider = "ollama:qwen2.5vl:7b".into();
         assert!(s.key_missing().is_none());
+        assert!(s.demo_notice().is_none());
+        s.settings.provider = "fake:demo".into();
+        assert!(s.demo_notice().is_some());
         s.settings.provider = "".into();
         assert!(s.key_missing().is_none());
+        // A saved key satisfies the missing-key notice.
+        let mut s = AppState::new();
+        s.settings.provider = "openai:gpt-6-luna".into();
+        if std::env::var("OPENAI_API_KEY").is_err() {
+            assert_eq!(s.key_missing().as_deref(), Some("OpenAI"));
+            s.keys.keys.insert("openai".into(), "sk-saved".into());
+            assert_eq!(s.key_source(), KeySource::Saved);
+            assert!(s.key_missing().is_none());
+            assert!(
+                s.brain_env()
+                    .iter()
+                    .any(|(k, v)| k == "OPENAI_API_KEY" && v == "sk-saved")
+            );
+            s.keys.keys.remove("openai");
+        }
     }
 
     #[test]
@@ -1311,6 +1594,7 @@ mod tests {
         // The key source: none for keyless/local models, typed when pasted,
         // and the env variable is read only by name.
         let mut state = AppState::new();
+        state.keys = crate::keys::KeyStore::at(Some(dir.join("keys.json")));
         state.settings.provider = "fake:demo".into();
         assert_eq!(state.key_source(), KeySource::None);
         state.settings.provider = "ollama:qwen2.5vl:7b".into();
@@ -1327,12 +1611,19 @@ mod tests {
             state.brain_env(),
             vec![("OPENROUTER_API_KEY".to_string(), "sk-test".to_string())]
         );
-        // Another vendor's key does not apply and is never handed over.
+        // Another vendor's key does not apply; only the OpenAI key itself
+        // (from the environment, here absent) would be handed over for it.
         state.settings.provider = "openai:gpt-6-luna".into();
         if std::env::var("OPENAI_API_KEY").is_err() {
             assert_eq!(state.key_source(), KeySource::None);
+            assert!(state.brain_env().is_empty());
         }
-        assert!(state.brain_env().is_empty());
+        assert!(
+            !state
+                .brain_env()
+                .iter()
+                .any(|(k, v)| k.contains("OPENROUTER") || v == "sk-test")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1423,6 +1714,30 @@ mod tests {
         assert_eq!(st.stop_shortcut, "control+shift+escape");
         assert!(st.microphone.is_empty());
         assert!(!st.update_daily);
+        assert_eq!(
+            st.pointer_tolerance,
+            freefall_client_core::safety::PointerTolerance::Standard
+        );
+        assert_eq!(st.companion_speed, 0.5);
+        assert_eq!(st.voice_engine_speech, "system");
+        assert_eq!(speech_model_named("parakeet:v3").unwrap().name, "Parakeet v3");
+        assert!(speech_model_named("nope").is_none());
+        assert_eq!(
+            SpeechModelState::parse("progress 0.42"),
+            Some(SpeechModelState::Downloading(0.42))
+        );
+        assert_eq!(SpeechModelState::parse("ready"), Some(SpeechModelState::Ready));
+        assert_eq!(SpeechModelState::parse("missing"), Some(SpeechModelState::Missing));
+        assert_eq!(
+            SpeechModelState::parse("error boom"),
+            Some(SpeechModelState::Failed("boom".into()))
+        );
+        assert_eq!(SpeechModelState::parse("other"), None);
+        assert_eq!(spd_rate(0.5), 0);
+        assert_eq!(spd_rate(1.0), 100);
+        assert_eq!(sapi_rate(0.0), -10);
+        assert!((openai_speed(0.5) - 1.0).abs() < 1e-9);
+        assert!((openai_speed(1.0) - 2.0).abs() < 1e-9);
         assert_eq!(clamp_countdown(0), 1);
         assert_eq!(clamp_countdown(15), 10);
         assert_eq!(clamp_countdown(4), 4);

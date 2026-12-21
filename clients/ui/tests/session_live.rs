@@ -117,6 +117,7 @@ fn spec(url: &str, name: &str) -> SessionSpec {
         routines: Vec::new(),
         app_notes: true,
         confirm_countdown: None,
+        pointer_tolerance: freefall_client_core::safety::PointerTolerance::Standard,
     }
 }
 
@@ -705,4 +706,120 @@ fn the_saved_routines_catalog_goes_out_only_after_consent_and_the_run_button_set
     );
     let _ = cmd_tx.send(UiCmd::Shutdown);
     thread.join().unwrap();
+}
+
+#[test]
+fn pointer_tolerance_and_the_speech_fallback_command_reach_the_session() {
+    // A stub brain that records the audio end, sends an `audio` error with
+    // `speech_fallback` (the brain could not transcribe), and records any
+    // spoken request the app makes on its own. It stops on shutdown.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+    let brain = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let mut spoken = None;
+        let mut audio_frames = 0usize;
+        let mut created = None;
+        while let Ok(msg) = ws.read() {
+            match msg {
+                Message::Binary(b) => {
+                    if b.first() == Some(&2) {
+                        audio_frames += 1;
+                    }
+                }
+                Message::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    let kind = v["type"].as_str().unwrap_or_default().to_string();
+                    match kind.as_str() {
+                        ev::SESSION_CREATE => {
+                            created = Some(v["data"].clone());
+                            ws.send(Message::text(encode(
+                                ev::SESSION_CREATED,
+                                Some("s_1"),
+                                0.0,
+                                1,
+                                &json!({"session":"s_1","brain":"freefall/0.3","provider":"fake:demo","decider":"local","stt":"off"}),
+                            )))
+                            .unwrap();
+                        }
+                        ev::INPUT_AUDIO_END => {
+                            // The brain could not transcribe: ask for the
+                            // app's own copy (speech_fallback).
+                            ws.send(Message::text(encode(
+                                ev::ERROR,
+                                Some("s_1"),
+                                1.0,
+                                2,
+                                &json!({"code":"audio","message":"No key for speech","speech_fallback":true}),
+                            )))
+                            .unwrap();
+                        }
+                        ev::INPUT_TEXT_APPEND if v["data"].get("spoken") == Some(&json!(true)) => {
+                            spoken = Some(v["data"].clone());
+                        }
+                        ev::INPUT_NACK => break,
+                        _ => {}
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        (created, audio_frames, spoken)
+    });
+    let s = spec(&url, "fallback");
+    let (ui_tx, ui_rx) = channel();
+    let (cmd_tx, cmd_rx) = channel();
+    let thread = std::thread::spawn(move || {
+        session_thread::run_session(s, opener(url), ui_tx, cmd_rx, || {});
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut asked = false;
+    while Instant::now() < deadline && !asked {
+        if let Ok(UiMsg::NeedsConsent(_)) = ui_rx.recv_timeout(Duration::from_millis(200)) {
+            asked = true;
+        }
+    }
+    assert!(asked);
+    cmd_tx.send(UiCmd::AcceptConsent).unwrap();
+    // Push to talk: two chunks, then the end; the brain asks for the fallback.
+    cmd_tx.send(UiCmd::Audio(vec![5u8; 960 * 2])).unwrap();
+    cmd_tx.send(UiCmd::Audio(vec![5u8; 960 * 2])).unwrap();
+    cmd_tx.send(UiCmd::AudioEnd { x: 1.0, y: 2.0 }).unwrap();
+    // Let the error and any fallback run, then stop the session.
+    let until = Instant::now() + Duration::from_millis(800);
+    let mut notes = Vec::new();
+    while Instant::now() < until {
+        if let Ok(UiMsg::Note(n)) = ui_rx.recv_timeout(Duration::from_millis(50)) {
+            notes.push(n);
+        }
+    }
+    cmd_tx
+        .send(UiCmd::SetPointerTolerance(
+            freefall_client_core::safety::PointerTolerance::Assistive,
+        ))
+        .unwrap();
+    cmd_tx.send(UiCmd::Stop).unwrap();
+    cmd_tx.send(UiCmd::Shutdown).unwrap();
+    thread.join().unwrap();
+    let (created, audio_frames, spoken) = brain.join().unwrap();
+    assert_eq!(audio_frames, 2);
+    // No fabricated transcript: on Linux there is no on-device recognizer (a
+    // plain note says to pick a model), and Windows' recognizer hears nothing
+    // in silence. Either way no spoken request goes out.
+    assert_eq!(spoken, None, "no fabricated transcript: {spoken:?}");
+    #[cfg(not(windows))]
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("no built-in speech recognition") || n.contains("speech:")),
+        "{notes:?}"
+    );
+    let create = created.expect("session.create");
+    assert!(
+        create.get("pointer_tolerance").is_none(),
+        "the tolerance is client-side only, not on the wire"
+    );
 }

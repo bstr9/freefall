@@ -65,6 +65,9 @@ pub struct ClientConfig {
     /// The confirmation pill waits at most this many seconds before answering
     /// no (Settings > Safety, 1..=10; None: the brain's countdown as it is).
     pub confirm_countdown_s: Option<f64>,
+    /// How easily a pointer move counts as the user taking over (Settings >
+    /// Safety: Sensitive / Standard / Assistive). Background keeps Standard.
+    pub pointer_tolerance: crate::safety::PointerTolerance,
 }
 
 impl ClientConfig {
@@ -87,6 +90,7 @@ impl ClientConfig {
             routines_catalog: Vec::new(),
             app_notes: true,
             confirm_countdown_s: None,
+            pointer_tolerance: crate::safety::PointerTolerance::Standard,
         }
     }
 }
@@ -317,6 +321,13 @@ pub struct Client<T: Transport> {
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let tolerate = cfg.pointer_tolerance.effective(if cfg.mode == Mode::Background {
+            crate::safety::DetectMode::Background
+        } else {
+            crate::safety::DetectMode::Other
+        });
+        let mut arbiter = InputArbiter::new();
+        arbiter.tolerance = tolerate;
         Client {
             cfg,
             t,
@@ -330,7 +341,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
-            arbiter: InputArbiter::new(),
+            arbiter,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -363,6 +374,23 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// The tolerance the arbiter uses: `cfg.pointer_tolerance` effective in
+    /// the session's mode (Background keeps Standard).
+    fn apply_tolerance(&mut self) {
+        let detect = if self.cfg.mode == Mode::Background {
+            crate::safety::DetectMode::Background
+        } else {
+            crate::safety::DetectMode::Other
+        };
+        self.arbiter.tolerance = self.cfg.pointer_tolerance.effective(detect);
+    }
+
+    /// Change the takeover pointer tolerance on the running session.
+    pub fn set_pointer_tolerance(&mut self, tolerance: crate::safety::PointerTolerance) {
+        self.cfg.pointer_tolerance = tolerance;
+        self.apply_tolerance();
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -535,6 +563,14 @@ impl<T: Transport> Client<T> {
     /// Live mode off (`live.stop`).
     pub fn stop_live(&mut self) -> Result<(), String> {
         self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// A transcript the app made on device after `speech_fallback`
+    /// (`input.text.append` with `spoken: true`): the brain handles it like
+    /// its own transcript (noise tags dropped, a stop word stops, the pointer
+    /// from `input.audio.end` kept). Never with replay or routine_only.
+    pub fn send_spoken(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "spoken": true }))
     }
 
     /// Tell the brain the user's local memory context (`memory.set`): "" turns
@@ -821,7 +857,10 @@ impl<T: Transport> Client<T> {
     /// as the macOS client's `resumeInput` does.
     pub fn resume_input(&mut self) {
         self.stopped = false;
+        let tolerance = self.cfg.pointer_tolerance;
         self.arbiter = InputArbiter::new();
+        self.arbiter.tolerance = tolerance;
+        self.apply_tolerance();
     }
 
     /// The displays the client's capture backend knows about.

@@ -1,59 +1,70 @@
 //! Spoken replies: text-to-speech for `say` lines and playback of the Live
 //! agent's `voice_out` PCM16 frames.
 //!
-//! Windows speaks through SAPI (`ISpVoice`) and plays PCM through winmm
-//! (`waveOut`), both on their own threads. Linux speaks through
-//! `spd-say` (speech-dispatcher) and plays PCM through `aplay`, started at
-//! run time; a machine without them stays silent without failing. Other
-//! systems compile a silent stub.
+//! Windows speaks through SAPI (`ISpVoice`, with the chosen voice and rate)
+//! and plays PCM through winmm (`waveOut`), both on their own threads. Linux
+//! speaks through `spd-say` (speech-dispatcher) and plays PCM through `aplay`,
+//! started at run time; a machine without them stays silent without failing.
+//! The optional OpenAI cloud voice sends the line to OpenAI's speech API with
+//! the user's OpenAI key and plays the PCM16 24 kHz mono it returns; without
+//! a key, or when it fails, the on-device voice speaks.
+//!
+//! HTTP goes through `crate::http` (WinHTTP on Windows, `curl` elsewhere), so
+//! the key never appears in arguments, logs or files.
 
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+/// What the user picked in Settings > Voice (ported from the macOS app's
+/// `SpeechSettings`): on-device voice by default, or the OpenAI cloud voice
+/// when enabled with a key (falls back to the system voice without one),
+/// the voice (system id/name or OpenAI voice name) and the rate (0..1,
+/// 0.5 normal).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeechSettings {
+    pub enabled: bool,
+    pub engine: SpeechEngine,
+    pub voice: Option<String>,
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechEngine {
+    System,
+    OpenAi,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        SpeechSettings {
+            enabled: false,
+            engine: SpeechEngine::System,
+            voice: None,
+            rate: 0.5,
+        }
+    }
+}
 
 enum SpeechCmd {
     Speak(String),
     Stop,
+    #[allow(dead_code)] // sent by Drop; the threads also exit when the channel closes
     Quit,
+}
+
+/// The state shared with the speech threads: the current settings and the
+/// OpenAI key (in memory only).
+struct Cloud {
+    settings: SpeechSettings,
+    key: Option<String>,
 }
 
 /// A spoken-replies engine. Cheap to hold; `speak` queues text in order,
 /// `stop` silences it at once (Esc, Stop, before a new push to talk).
 pub struct Speech {
     tx: Option<Sender<SpeechCmd>>,
-}
-
-impl Speech {
-    pub fn new() -> Speech {
-        #[cfg(windows)]
-        {
-            Speech {
-                tx: win::start_speech(),
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Speech {
-                tx: linux::start_speech(),
-            }
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            Speech { tx: None }
-        }
-    }
-
-    pub fn speak(&self, text: &str) {
-        if !text.trim().is_empty()
-            && let Some(tx) = &self.tx
-        {
-            let _ = tx.send(SpeechCmd::Speak(text.to_string()));
-        }
-    }
-
-    pub fn stop(&self) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(SpeechCmd::Stop);
-        }
-    }
+    cloud: Arc<Mutex<Cloud>>,
+    player: Arc<PcmPlayer>,
 }
 
 impl Default for Speech {
@@ -62,15 +73,146 @@ impl Default for Speech {
     }
 }
 
-impl Drop for Speech {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(SpeechCmd::Quit);
+impl Speech {
+    pub fn new() -> Speech {
+        Speech::with(
+            SpeechSettings::default(),
+            None,
+            Arc::new(crate::speech::PcmPlayer::new()),
+        )
+    }
+
+    /// A speech engine for the given settings; `player` plays the cloud
+    /// voice's PCM16 24 kHz mono chunks (the same player Live uses).
+    pub fn with(settings: SpeechSettings, openai_key: Option<String>, player: Arc<PcmPlayer>) -> Speech {
+        let cloud = Arc::new(Mutex::new(Cloud {
+            settings,
+            key: openai_key.filter(|k| !k.trim().is_empty()),
+        }));
+        #[cfg(windows)]
+        let tx = win::start_speech(cloud.clone());
+        #[cfg(target_os = "linux")]
+        let tx = linux::start_speech(cloud.clone());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let tx = {
+            let _ = &cloud;
+            None
+        };
+        Speech { tx, cloud, player }
+    }
+
+    /// Apply new settings and key to the running engine (the macOS app's
+    /// `setSpeech`); stops anything speaking when the voice changes.
+    pub fn configure(&self, settings: SpeechSettings, openai_key: Option<String>) {
+        let mut c = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = c.settings != settings || c.key.as_deref() != openai_key.as_deref();
+        c.settings = settings;
+        c.key = openai_key.filter(|k| !k.trim().is_empty());
+        drop(c);
+        if changed {
+            self.stop();
+        }
+    }
+
+    /// Whether a line would be spoken by the cloud engine right now.
+    pub fn cloud_active(&self) -> bool {
+        let c = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
+        c.settings.enabled && c.settings.engine == SpeechEngine::OpenAi && c.key.is_some()
+    }
+
+    pub fn speak(&self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.cloud_active() {
+            let cloud = self.cloud.clone();
+            let player = self.player.clone();
+            let local = self.tx.clone();
+            let text = text.to_string();
+            std::thread::Builder::new()
+                .name("freefall-cloud-tts".into())
+                .spawn(move || {
+                    let (settings, key) = {
+                        let c = cloud.lock().unwrap_or_else(|e| e.into_inner());
+                        (c.settings.clone(), c.key.clone().unwrap_or_default())
+                    };
+                    if cloud_speak(&settings, &key, &text, &player).is_err() {
+                        // Fall back to the voice on this computer (the macOS
+                        // app does the same without a key or when OpenAI fails).
+                        if let Some(tx) = &local {
+                            let _ = tx.send(SpeechCmd::Speak(text));
+                        }
+                    }
+                })
+                .ok();
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(SpeechCmd::Speak(text.to_string()));
+        }
+    }
+
+    pub fn stop(&self) {
+        self.player.stop();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(SpeechCmd::Stop);
+        }
+    }
+
+    /// Installed voices for the Settings picker: (id, "Name (language)").
+    pub fn voices() -> Vec<(String, String)> {
+        #[cfg(windows)]
+        {
+            win::voices()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::voices()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Vec::new()
         }
     }
 }
 
-/// Plays PCM16 24 kHz mono frames as they arrive (the Live agent's voice).
+/// One line through OpenAI's speech API: PCM16 24 kHz mono, played in 40 ms
+/// chunks. The key travels only in the Authorization header.
+fn cloud_speak(settings: &SpeechSettings, key: &str, line: &str, player: &PcmPlayer) -> Result<(), String> {
+    let speed = 2f64.powf((settings.rate.clamp(0.0, 1.0) - 0.5) * 2.0);
+    let speed = (speed * 100.0).round() / 100.0;
+    let voice = settings
+        .voice
+        .as_deref()
+        .filter(|v| crate::ui_state::CLOUD_VOICES.contains(v))
+        .unwrap_or("alloy");
+    let body = serde_json::json!({
+        "model": crate::ui_state::CLOUD_TTS_MODEL,
+        "input": line.chars().take(4000).collect::<String>(),
+        "voice": voice,
+        "response_format": "pcm",
+        "speed": speed,
+    })
+    .to_string();
+    let headers = vec![
+        ("Authorization".to_string(), format!("Bearer {key}")),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    let res = crate::http::post("https://api.openai.com/v1/audio/speech", &headers, body.as_bytes());
+    if !res.ok() {
+        return Err(format!(
+            "cloud voice: {}",
+            res.status.map(|s| s.to_string()).unwrap_or_else(|| "no answer".into())
+        ));
+    }
+    for chunk in res.body.chunks(1920) {
+        player.play(chunk.to_vec());
+    }
+    Ok(())
+}
+
+/// Plays PCM16 24 kHz mono frames as they arrive (the Live agent's voice and
+/// the cloud spoken replies).
 pub struct PcmPlayer {
     tx: Option<Sender<PcmCmd>>,
 }
@@ -126,21 +268,86 @@ impl Drop for PcmPlayer {
 
 #[cfg(windows)]
 mod win {
-    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+    use std::sync::Mutex;
 
-    use super::{PcmCmd, SpeechCmd};
+    use super::{Cloud, PcmCmd, SpeechCmd};
 
-    pub fn start_speech() -> Option<Sender<SpeechCmd>> {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn start_speech(cloud: Arc<Mutex<Cloud>>) -> Option<std::sync::mpsc::Sender<SpeechCmd>> {
         let (tx, rx) = std::sync::mpsc::channel::<SpeechCmd>();
         std::thread::Builder::new()
             .name("freefall-tts".into())
-            .spawn(move || speech_thread(rx))
+            .spawn(move || speech_thread(rx, cloud))
             .ok()?;
         Some(tx)
     }
 
-    fn speech_thread(rx: std::sync::mpsc::Receiver<SpeechCmd>) {
-        use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SpVoice};
+    /// Installed SAPI voices: (id, "Name (Language)").
+    pub fn voices() -> Vec<(String, String)> {
+        use windows::Win32::Media::Speech::{
+            IEnumSpObjectTokens, ISpObjectToken, ISpObjectTokenCategory, SPCAT_VOICES, SpObjectTokenCategory,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        };
+        use windows::core::PCWSTR;
+        // SAFETY: COM is initialised on this call and balanced before return;
+        // every COM object and returned string is released here.
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let initialized = hr.is_ok();
+            let mut out = Vec::new();
+            if let Ok(cat) = CoCreateInstance::<_, ISpObjectTokenCategory>(&SpObjectTokenCategory, None, CLSCTX_ALL)
+                && cat.SetId(SPCAT_VOICES, false).is_ok()
+                && let Ok(enum_) = cat.EnumTokens(PCWSTR::null(), PCWSTR::null())
+            {
+                let _ = std::mem::size_of::<IEnumSpObjectTokens>();
+                let mut n = 0u32;
+                let _ = enum_.GetCount(&mut n);
+                for i in 0..n {
+                    let Ok(token) = enum_.Item(i) else { continue };
+                    let take = |pw: windows::core::PWSTR| -> String {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+                        s
+                    };
+                    let id = token.GetId().ok().map(take).unwrap_or_default();
+                    let name = token
+                        .GetStringValue(PCWSTR(wide("Name").as_ptr()))
+                        .ok()
+                        .map(take)
+                        .unwrap_or_default();
+                    let lang = token
+                        .GetStringValue(PCWSTR(wide("Language").as_ptr()))
+                        .ok()
+                        .map(take)
+                        .unwrap_or_default();
+                    if !id.is_empty() && !name.is_empty() {
+                        let label = if lang.is_empty() {
+                            name
+                        } else {
+                            format!("{name} ({lang})")
+                        };
+                        out.push((id, label));
+                    }
+                }
+            }
+            if initialized {
+                CoUninitialize();
+            }
+            let _ = std::mem::size_of::<ISpObjectToken>();
+            out
+        }
+    }
+
+    fn speech_thread(rx: std::sync::mpsc::Receiver<SpeechCmd>, cloud: Arc<Mutex<Cloud>>) {
+        use windows::Win32::Media::Speech::{
+            ISpObjectToken, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SpObjectToken, SpVoice,
+        };
         use windows::Win32::System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         };
@@ -149,7 +356,8 @@ mod win {
         // SAFETY: this thread owns its COM apartment and creation.
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let voice: Option<ISpVoice> = CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok();
+            let voice: Option<windows::Win32::Media::Speech::ISpVoice> =
+                CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok();
             let Some(voice) = voice else {
                 // No SAPI voice on this system: drain commands and stay silent.
                 while let Ok(cmd) = rx.recv() {
@@ -165,11 +373,25 @@ mod win {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     SpeechCmd::Speak(text) => {
-                        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                        // Apply the current voice and rate (0..1 -> SAPI -10..10).
+                        let (voice_id, rate) = {
+                            let c = cloud.lock().unwrap_or_else(|e| e.into_inner());
+                            (c.settings.voice.clone(), c.settings.rate)
+                        };
+                        if let Some(id) = voice_id {
+                            let wide_id = wide(&id);
+                            if let Ok(token) = CoCreateInstance::<_, ISpObjectToken>(&SpObjectToken, None, CLSCTX_ALL)
+                                && token.SetId(None, PCWSTR(wide_id.as_ptr()), false).is_ok()
+                            {
+                                let _ = voice.SetVoice(&token);
+                            }
+                        }
+                        let _ = voice.SetRate(crate::ui_state::sapi_rate(rate));
+                        let wide_text = wide(&text);
                         // Purge queued speech, then speak asynchronously; not XML
                         // so characters like `<` in the answer are read as text.
                         let _ = voice.Speak(
-                            PCWSTR(wide.as_ptr()),
+                            PCWSTR(wide_text.as_ptr()),
                             (SPF_ASYNC.0 | SPF_IS_NOT_XML.0 | SPF_PURGEBEFORESPEAK.0) as u32,
                             None,
                         );
@@ -188,7 +410,7 @@ mod win {
         }
     }
 
-    pub fn start_pcm() -> Option<Sender<PcmCmd>> {
+    pub fn start_pcm() -> Option<std::sync::mpsc::Sender<PcmCmd>> {
         let (tx, rx) = std::sync::mpsc::channel::<PcmCmd>();
         std::thread::Builder::new()
             .name("freefall-voice".into())
@@ -309,10 +531,42 @@ mod linux {
     use std::io::Write;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
 
-    use super::{PcmCmd, SpeechCmd};
+    use super::{Cloud, PcmCmd, SpeechCmd};
 
-    pub fn start_speech() -> Option<Sender<SpeechCmd>> {
+    /// Installed speech-dispatcher voices: (name, "Name (language)").
+    pub fn voices() -> Vec<(String, String)> {
+        let Ok(out) = Command::new("spd-say").arg("-L").output() else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut voices: Vec<(String, String)> = Vec::new();
+        for line in text.lines().skip(1) {
+            // Lines look like "          English (America)+Alex        en-US   Alex";
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 3 {
+                continue;
+            }
+            let lang = cols[cols.len() - 2];
+            let variant = cols[cols.len() - 1];
+            let display = cols[..cols.len() - 2].join(" ");
+            let (lang_part, name_part) = match display.rsplit_once('+') {
+                Some((l, n)) => (l.to_string(), n.to_string()),
+                None => (display.clone(), variant.to_string()),
+            };
+            let name = format!("{lang_part}+{name_part}");
+            if voices.iter().any(|(n, _)| n == &name) {
+                continue;
+            }
+            let label = format!("{name} ({lang})");
+            voices.push((name, label));
+        }
+        voices.sort_by_key(|a| a.1.to_lowercase());
+        voices
+    }
+
+    pub fn start_speech(cloud: Arc<Mutex<Cloud>>) -> Option<Sender<SpeechCmd>> {
         // Only if speech-dispatcher's client is present.
         if Command::new("spd-say")
             .arg("--version")
@@ -330,10 +584,21 @@ mod linux {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         SpeechCmd::Speak(text) => {
+                            let (voice, rate) = {
+                                let c = cloud.lock().unwrap_or_else(|e| e.into_inner());
+                                (c.settings.voice.clone(), c.settings.rate)
+                            };
                             // One process per line, queued by speech-dispatcher;
-                            // `--` keeps a line starting with '-' as text.
-                            let _ = Command::new("spd-say")
-                                .args(["-N", "freefall", "--", &text])
+                            // `--` keeps a line starting with '-' as text. The
+                            // rate is -100..100 (0.5 normal) and the chosen voice
+                            // is passed with -y (spd-say lists them with -L).
+                            let mut cmd = Command::new("spd-say");
+                            cmd.args(["-N", "freefall", "-r", &crate::ui_state::spd_rate(rate).to_string()]);
+                            if let Some(v) = voice.filter(|v| !v.is_empty()) {
+                                cmd.args(["-y", &v]);
+                            }
+                            cmd.arg("--").arg(&text);
+                            let _ = cmd
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::null())
                                 .stderr(Stdio::null())

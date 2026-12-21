@@ -76,6 +76,38 @@ pub struct PopoverActions {
     pub shortcuts_changed: bool,
     /// Microphone changed: the next talk uses it.
     pub microphone_changed: bool,
+    /// The provider picker picked a provider (name): switch model to its default.
+    pub pick_provider: Option<String>,
+    /// Check and save a pasted key for a vendor (the key is in memory only).
+    pub key_save: Option<(String, String)>,
+    /// Check a pasted key without saving it.
+    pub key_check: Option<(String, String)>,
+    /// Remove a saved key for a vendor.
+    pub key_remove: Option<String>,
+    /// "Play a test reply": speak one fixed line in the picked voice.
+    pub test_voice: bool,
+    /// Local speech model: download (install), remove, cancel, refresh status.
+    pub speech_install: Option<String>,
+    pub speech_remove: Option<String>,
+    pub speech_cancel: bool,
+    pub speech_refresh: bool,
+    /// The update row was clicked: advance the update phase (check, download,
+    /// or restart and install).
+    pub update_action: bool,
+    /// Reset one saved key field (the password field was cleared and saved).
+    pub refresh_apps: bool,
+    /// The app whose notes are about to be removed (asks first).
+    pub ask_remove_note: Option<String>,
+    /// Confirm removing that app's notes / cancel it.
+    pub confirm_remove_note: bool,
+    pub cancel_remove_note: bool,
+    /// Companion speed slider value changed (0..1).
+    pub speed_changed: bool,
+    /// The Settings pointer tolerance changed (applied to the running session).
+    pub pointer_tolerance_changed: bool,
+    /// "See it work first" / "Try a dry run": the instant demo (scroll down,
+    /// Demo model, dry-run, no key).
+    pub first_look: bool,
 }
 
 /// Fixed width of the popover (points), matching the macOS app.
@@ -407,6 +439,17 @@ pub fn draw_popover(ui: &mut Ui, state: &mut AppState, actions: &mut PopoverActi
             .font(FontId::proportional(12.0))
             .color(ink2),
     );
+    // The Demo model notice: a scripted demo shows a plan but never acts.
+    if let Some(note) = state.demo_notice() {
+        ui.add_space(8.0);
+        card_frame(dark).show(ui, |ui| {
+            ui.label(
+                RichText::new(note)
+                    .font(FontId::proportional(11.5))
+                    .color(palette::HOLD.get(dark)),
+            );
+        });
+    }
     // The picked model needs a key and has none: say so and offer Settings.
     if let Some(name) = state.key_missing() {
         ui.add_space(8.0);
@@ -769,6 +812,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
     }
     let ink = palette::INK.get(dark);
     let ink2 = palette::INK2.get(dark);
+    let ink3 = palette::INK3.get(dark);
     let mut open = true;
     egui::Window::new("Settings")
         .collapsible(false)
@@ -786,7 +830,24 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 section_header(ui, "GENERAL", dark);
                 ui.checkbox(&mut s.show_buddy, "Show the companion");
                 ui.checkbox(&mut s.follow_pointer, "Follow the pointer when idle");
-                ui.checkbox(&mut s.spoken_replies, "Speak answers and Live replies aloud");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Companion speed").color(ink));
+                    ui.label(
+                        RichText::new("Careful")
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
+                    let before = s.companion_speed;
+                    ui.add(egui::Slider::new(&mut s.companion_speed, 0.0..=1.0).step_by(0.5).show_value(false));
+                    ui.label(
+                        RichText::new("Fast")
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
+                    if (s.companion_speed - before).abs() > f64::EPSILON {
+                        actions.speed_changed = true;
+                    }
+                });
                 ui.checkbox(&mut s.drawings_paused, "Pause drawing on screen");
                 ui.label(
                     RichText::new("While paused the overlay shows no drawings and the brain is told. Esc clears the drawings.")
@@ -837,6 +898,13 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                         .font(FontId::proportional(11.5))
                         .color(ink2),
                 );
+                if state.notes_enabled == Some(false) {
+                    ui.label(
+                        RichText::new("Notes are off in the brain's config (app_notes = false), so none are sent.")
+                            .font(FontId::proportional(11.0))
+                            .color(palette::HOLD.get(dark)),
+                    );
+                }
                 let notes_recipient = state.created.as_ref().and_then(|c| {
                     freefall_client_core::disclosure::notes_recipient(c, &freefall_client_core::disclosure::env_base_url)
                 });
@@ -865,8 +933,17 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pill_button(ui, "Remove", false, false, dark).clicked() {
-                                actions.remove_note = Some(app.clone());
+                            if let Some(pending) = &state.pending_remove_note {
+                                if pending == app {
+                                    if pill_button(ui, "Remove all notes", false, false, dark).clicked() {
+                                        actions.confirm_remove_note = true;
+                                    }
+                                    if pill_button(ui, "Cancel", false, false, dark).clicked() {
+                                        actions.cancel_remove_note = true;
+                                    }
+                                }
+                            } else if pill_button(ui, "Remove", false, false, dark).clicked() {
+                                actions.ask_remove_note = Some(app.clone());
                             }
                         });
                     });
@@ -882,6 +959,14 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 let (mut app, mut text): (String, String) =
                     ui.data_mut(|d| d.get_temp(note_id).unwrap_or_default());
                 ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("freefall_note_app_pick")
+                        .selected_text(if app.is_empty() { "Pick a running app" } else { app.as_str() })
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for name in &state.running_apps {
+                                ui.selectable_value(&mut app, name.clone(), name);
+                            }
+                        });
                     ui.add(
                         egui::TextEdit::singleline(&mut app)
                             .hint_text("App, e.g. Mail")
@@ -1004,9 +1089,54 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                             .color(ink2),
                     );
                 });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pointer tolerance").color(ink));
+                    for tol in [
+                        freefall_client_core::safety::PointerTolerance::Sensitive,
+                        freefall_client_core::safety::PointerTolerance::Standard,
+                        freefall_client_core::safety::PointerTolerance::Assistive,
+                    ] {
+                        let on = s.pointer_tolerance == tol;
+                        if ui.selectable_label(on, tol.title()).clicked() {
+                            s.pointer_tolerance = tol;
+                            actions.pointer_tolerance_changed = true;
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} Used in Drive and Dry-run; Background keeps Standard.",
+                        s.pointer_tolerance.note()
+                    ))
+                    .font(FontId::proportional(10.5))
+                    .color(ink3),
+                );
+                ui.label(
+                    RichText::new("Stop: Esc twice, always on. Confirm / cancel: Return and Esc on the pill.")
+                        .font(FontId::proportional(10.5))
+                        .color(ink3),
+                );
                 ui.add_space(8.0);
 
                 section_header(ui, "MODEL", dark);
+                // The provider picker and model: like the macOS app's Models
+                // pane, a provider list with its default model and the
+                // benchmark note, plus the free-text spec.
+                let current = crate::keys::provider_of_spec(&s.provider);
+                let selected_name = current.map(|p| p.name).unwrap_or("Custom");
+                egui::ComboBox::from_id_salt("freefall_provider")
+                    .selected_text(selected_name)
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for p in crate::keys::PROVIDERS.iter() {
+                            if ui
+                                .selectable_label(selected_name == p.name, p.name)
+                                .clicked()
+                            {
+                                actions.pick_provider = Some(p.name.to_string());
+                            }
+                        }
+                    });
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut s.provider)
                         .hint_text("vendor:model, e.g. openrouter:anthropic/claude-haiku-5.5")
@@ -1014,11 +1144,50 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 );
                 if resp.changed() {
                     restart = true;
-                    // A key for another vendor does not carry over.
                     if state.api_key.vendor != vendor_of(&s.provider).to_ascii_lowercase() {
                         state.api_key.value.clear();
                     }
                     state.api_key.vendor = vendor_of(&s.provider).to_ascii_lowercase();
+                }
+                if let Some(p) = current {
+                    ui.label(
+                        RichText::new(p.hint)
+                            .font(FontId::proportional(11.0))
+                            .color(ink3),
+                    );
+                    // The benchmark's picks for this provider (best overall,
+                    // best value, best local) with their numbers.
+                    if p.vendor != "fake" {
+                        let picks = crate::picks::ModelPicks::load();
+                        let model = s.provider.split_once(':').map(|(_, m)| m).unwrap_or(p.default_model);
+                        for line in picks.lines(p.vendor, p.name, Some(model)) {
+                            ui.label(
+                                RichText::new(line)
+                                    .font(FontId::proportional(10.5))
+                                    .color(ink3),
+                            );
+                        }
+                    }
+                    if p.vendor == "chatgpt" {
+                        let sign_in = crate::gpt_plan::state();
+                        ui.label(
+                            RichText::new(sign_in.summary())
+                                .font(FontId::proportional(11.0))
+                                .color(if sign_in.usable() {
+                                    palette::LANDED.get(dark)
+                                } else {
+                                    ink3
+                                }),
+                        );
+                        if sign_in.can_sign_in()
+                            && pill_button(ui, "Sign in with ChatGPT", false, false, dark).clicked()
+                        {
+                            actions.open_settings = true;
+                            if let Ok(cx) = crate::gpt_plan::find_codex().ok_or("no codex") {
+                                let _ = std::process::Command::new(cx).arg("login").spawn();
+                            }
+                        }
+                    }
                 }
                 if s.provider.trim().is_empty() {
                     ui.label(
@@ -1027,14 +1196,29 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                             .color(ink2),
                     );
                 }
+                if let Some(note) = state.demo_notice() {
+                    ui.label(
+                        RichText::new(note)
+                            .font(FontId::proportional(11.0))
+                            .color(palette::HOLD.get(dark)),
+                    );
+                }
                 // The key: status, and a password field when the model needs one.
                 let needs_key = s.provider_spec().is_some() && !crate::ui_state::needs_no_key(s.provider_spec().unwrap());
                 if needs_key {
+                    let vendor = vendor_of(&s.provider).to_ascii_lowercase();
                     let env = crate::ui_state::key_env_name(&s.provider).unwrap_or("the provider's key variable");
                     match state.key_source() {
                         KeySource::Typed => {
                             ui.label(
                                 RichText::new("Key: typed here, this run only. Never saved to disk or logs.")
+                                    .font(FontId::proportional(11.5))
+                                    .color(palette::LANDED.get(dark)),
+                            );
+                        }
+                        KeySource::Saved => {
+                            ui.label(
+                                RichText::new("Key: saved in ~/.freefall/keys.json (readable by you alone).")
                                     .font(FontId::proportional(11.5))
                                     .color(palette::LANDED.get(dark)),
                             );
@@ -1048,30 +1232,57 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                         }
                         KeySource::None => {
                             ui.label(
-                                RichText::new(format!("Key: none yet. Paste it here (this run only) or set {env}."))
+                                RichText::new(format!("Key: none yet. Paste it here or set {env}."))
                                     .font(FontId::proportional(11.5))
                                     .color(palette::HOLD.get(dark)),
                             );
                         }
                     }
-                    let vendor = vendor_of(&s.provider).to_ascii_lowercase();
                     let key_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.api_key.value)
-                            .hint_text("Paste the API key (not saved)")
+                            .hint_text("Paste the API key (checked before saving)")
                             .password(true)
                             .desired_width(f32::INFINITY),
                     );
                     if key_resp.changed() {
-                        state.api_key.vendor = vendor;
+                        state.api_key.vendor = vendor.clone();
+                        state.key_check = None;
                         restart = true;
                     }
-                    if key_resp.has_focus() || !state.api_key.value.is_empty() {
+                    ui.horizontal(|ui| {
+                        let can = !state.api_key.value.trim().is_empty() && !state.key_checking;
+                        if ui.add_enabled(can, egui::Button::new("Save key")).clicked() {
+                            actions.key_save = Some((vendor.clone(), state.api_key.value.trim().to_string()));
+                        }
+                        if ui
+                            .add_enabled(!state.key_checking && state.keys.get(&vendor).is_some(), egui::Button::new("Remove saved key"))
+                            .clicked()
+                        {
+                            actions.key_remove = Some(vendor.clone());
+                        }
+                    });
+                    if state.key_checking {
                         ui.label(
-                            RichText::new("The key goes only to the brain this app starts, as its environment; clear the field to remove it.")
+                            RichText::new("Checking the key…")
                                 .font(FontId::proportional(11.0))
                                 .color(ink2),
                         );
+                    } else if let Some(msg) = &state.key_check {
+                        ui.label(
+                            RichText::new(msg)
+                                .font(FontId::proportional(11.0))
+                                .color(if msg.contains("refused") || msg.contains("Could not") {
+                                    palette::CUTAWAY.get(dark)
+                                } else {
+                                    palette::LANDED.get(dark)
+                                }),
+                        );
                     }
+                    ui.label(
+                        RichText::new("Keys are checked with one free request before saving, then kept in ~/.freefall/keys.json (0600). Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts, as that process's environment: never over the network, never to logs. Saving a key or changing the model restarts that brain.")
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
                 } else if s.provider_spec().is_some() {
                     ui.label(
                         RichText::new("This model needs no key (it runs on this computer or is scripted).")
@@ -1097,7 +1308,28 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 );
                 ui.add_space(8.0);
 
-                section_header(ui, "VOICE & SAFETY CHECK", dark);
+                section_header(ui, "VOICE", dark);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Speech to text").color(ink));
+                    let lang_before = s.stt_language.clone();
+                    egui::ComboBox::from_id_salt("freefall_stt_lang")
+                        .selected_text(
+                            crate::ui_state::LANGUAGES
+                                .iter()
+                                .find(|(c, _)| *c == s.stt_language.trim())
+                                .map(|(_, n)| *n)
+                                .unwrap_or("Detect automatically"),
+                        )
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            for (code, name) in crate::ui_state::LANGUAGES {
+                                ui.selectable_value(&mut s.stt_language, code.to_string(), name);
+                            }
+                        });
+                    if s.stt_language != lang_before {
+                        restart = true;
+                    }
+                });
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut s.stt)
                         .hint_text("off | whisper-local | parakeet:v3 | openai:gpt-4o-mini-transcribe")
@@ -1106,14 +1338,237 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 if resp.changed() {
                     restart = true;
                 }
-                let lang = ui.add(
-                    egui::TextEdit::singleline(&mut s.stt_language)
-                        .hint_text("Language, e.g. en or zh (auto if empty)")
-                        .desired_width(f32::INFINITY),
+                ui.label(
+                    RichText::new("Who turns your speech into text. A model on this computer keeps your voice here; a hosted one sends the audio to its company, named in the consent screen.")
+                        .font(FontId::proportional(10.5))
+                        .color(ink3),
                 );
-                if lang.changed() {
-                    restart = true;
+                // "Understand speech with": Cloud, or a downloaded local model.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Understand speech with").color(ink));
+                    let before = s.speech_model.clone();
+                    egui::ComboBox::from_id_salt("freefall_speech_model_pick")
+                        .selected_text(if s.speech_model.is_empty() {
+                            "Cloud".to_string()
+                        } else {
+                            crate::ui_state::speech_model_named(&s.speech_model)
+                                .map(|m| format!("{} (on this computer)", m.name))
+                                .unwrap_or_else(|| s.speech_model.clone())
+                        })
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.speech_model, String::new(), "Cloud");
+                            for m in crate::ui_state::SPEECH_MODELS.iter() {
+                                let ready = state.speech_states.get(m.id) == Some(&crate::ui_state::SpeechModelState::Ready);
+                                if ready || s.speech_model == m.id {
+                                    ui.selectable_value(
+                                        &mut s.speech_model,
+                                        m.id.to_string(),
+                                        format!("{} (on this computer)", m.name),
+                                    );
+                                }
+                            }
+                        });
+                    if s.speech_model != before {
+                        s.stt = s.speech_model.clone();
+                        restart = true;
+                    }
+                });
+                if !s.speech_model.is_empty() {
+                    ui.label(
+                        RichText::new("Your voice stays on this computer; the text of what you say still goes to your model. Live mode stays off while a model here is in use, because it streams your voice to its model.")
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
                 }
+                ui.add_space(4.0);
+                section_header(ui, "MODELS ON THIS COMPUTER", dark);
+                if state.speech_runtime.is_some() {
+                    ui.label(
+                        RichText::new("On-device speech needs Python 3.12 or 3.13 and the local-stt extra in this brain. The DMG/AppImage ships it; for a source install, run make app.")
+                            .font(FontId::proportional(10.5))
+                            .color(ink2),
+                    );
+                }
+                for m in crate::ui_state::SPEECH_MODELS.iter() {
+                    let st = state
+                        .speech_states
+                        .get(m.id)
+                        .cloned()
+                        .unwrap_or(crate::ui_state::SpeechModelState::Checking);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(m.name).color(ink));
+                        ui.label(
+                            RichText::new(m.size)
+                                .font(FontId::proportional(10.5))
+                                .color(ink3),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            match &st {
+                                crate::ui_state::SpeechModelState::Checking
+                                | crate::ui_state::SpeechModelState::Unavailable => {
+                                    ui.spinner();
+                                }
+                                crate::ui_state::SpeechModelState::Missing
+                                | crate::ui_state::SpeechModelState::Failed(_) => {
+                                    if pill_button(ui, "Download", true, false, dark).clicked() {
+                                        actions.speech_install = Some(m.id.to_string());
+                                    }
+                                }
+                                crate::ui_state::SpeechModelState::Downloading(p) => {
+                                    if pill_button(ui, "Cancel", false, false, dark).clicked() {
+                                        actions.speech_cancel = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{} %", (p * 100.0).round() as i32))
+                                            .font(FontId::monospace(10.5))
+                                            .color(ink2),
+                                    );
+                                }
+                                crate::ui_state::SpeechModelState::Ready => {
+                                    if s.speech_model == m.id {
+                                        ui.label(
+                                            RichText::new("In use")
+                                                .font(FontId::proportional(10.5))
+                                                .color(palette::LANDED.get(dark)),
+                                        );
+                                    }
+                                    if pill_button(ui, "Remove", false, false, dark).clicked() {
+                                        actions.speech_remove = Some(m.id.to_string());
+                                    }
+                                }
+                            }
+                            let _ = &state.speech_working;
+                        });
+                    });
+                    ui.label(
+                        RichText::new(m.note)
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
+                    if let crate::ui_state::SpeechModelState::Failed(why) = &st {
+                        ui.label(
+                            RichText::new(why)
+                                .font(FontId::proportional(10.5))
+                                .color(palette::CUTAWAY.get(dark)),
+                        );
+                    }
+                }
+                if let Some(why) = &state.speech_removal_error {
+                    ui.label(
+                        RichText::new(why)
+                            .font(FontId::proportional(10.5))
+                            .color(palette::CUTAWAY.get(dark)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if pill_button(ui, "Refresh model status", false, false, dark).clicked() {
+                        actions.speech_refresh = true;
+                    }
+                });
+                ui.add_space(8.0);
+
+                section_header(ui, "SPOKEN REPLIES", dark);
+                ui.checkbox(&mut s.spoken_replies, "Speak answers and Live replies aloud");
+                ui.label(
+                    RichText::new("Off by default. Answers are always written on screen; this reads them out loud too.")
+                        .font(FontId::proportional(10.5))
+                        .color(ink3),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Voice engine").color(ink));
+                    let before = s.voice_engine_speech.clone();
+                    egui::ComboBox::from_id_salt("freefall_voice_engine")
+                        .selected_text(if s.voice_engine_speech == "openai" {
+                            "OpenAI (cloud)"
+                        } else {
+                            "On this computer"
+                        })
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut s.voice_engine_speech,
+                                "system".to_string(),
+                                "On this computer",
+                            );
+                            ui.selectable_value(&mut s.voice_engine_speech, "openai".to_string(), "OpenAI (cloud)");
+                        });
+                    if s.voice_engine_speech != before {
+                        s.voice_name.clear();
+                        restart = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Voice").color(ink));
+                    let before = s.voice_name.clone();
+                    let label = |v: &str| -> String {
+                        if v.is_empty() {
+                            "Default".to_string()
+                        } else if s.voice_engine_speech == "openai" {
+                            v.to_string()
+                        } else {
+                            state
+                                .voices
+                                .iter()
+                                .find(|(id, _)| id == v)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| v.to_string())
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("freefall_voice_name")
+                        .selected_text(label(&s.voice_name))
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.voice_name, String::new(), "Default");
+                            if s.voice_engine_speech == "openai" {
+                                for v in crate::ui_state::CLOUD_VOICES {
+                                    ui.selectable_value(&mut s.voice_name, v.to_string(), v);
+                                }
+                            } else {
+                                for (id, name) in &state.voices {
+                                    ui.selectable_value(&mut s.voice_name, id.clone(), name);
+                                }
+                            }
+                        });
+                    if s.voice_name != before {
+                        restart = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Rate").color(ink));
+                    ui.label(
+                        RichText::new("Slow")
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
+                    let before = s.voice_rate;
+                    ui.add(egui::Slider::new(&mut s.voice_rate, 0.0..=1.0).show_value(false));
+                    ui.label(
+                        RichText::new("Fast")
+                            .font(FontId::proportional(10.5))
+                            .color(ink3),
+                    );
+                    if (s.voice_rate - before).abs() > f64::EPSILON {
+                        restart = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if pill_button(ui, "Play a test reply", false, false, dark).clicked() {
+                        actions.test_voice = true;
+                    }
+                    ui.label(
+                        RichText::new(if s.voice_engine_speech == "openai" {
+                            "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once. Falls back to the voice on this computer without a key."
+                        } else {
+                            "Spoken on this computer: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
+                        })
+                        .font(FontId::proportional(10.5))
+                        .color(ink3),
+                    );
+                });
+                ui.add_space(8.0);
+
+                section_header(ui, "SAFETY CHECK", dark);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut s.decider)
                         .hint_text("Safety check: local (default) or openai:gpt-6-luna")
@@ -1142,8 +1597,13 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                     "Check for updates once a day (asks GitHub, only tells you)",
                 );
                 ui.horizontal(|ui| {
-                    if pill_button(ui, "Check for updates", false, false, dark).clicked() {
-                        actions.check_updates = true;
+                    let title = state.update_phase.menu_title();
+                    let enabled = state.update_phase.enabled();
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(RichText::new(title).color(ink)))
+                        .clicked()
+                    {
+                        actions.update_action = true;
                     }
                     if let Some(note) = &state.update_note {
                         ui.label(
@@ -1240,6 +1700,24 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 ui.add_space(8.0);
 
                 section_header(ui, "ABOUT", dark);
+                ui.label(
+                    RichText::new(format!(
+                        "Freefall {}. Open source, model-agnostic.",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .font(FontId::proportional(11.5))
+                    .color(ink2),
+                );
+                if let Some(created) = &state.created {
+                    ui.label(
+                        RichText::new(freefall_client_core::disclosure::line(
+                            created,
+                            &freefall_client_core::disclosure::env_base_url,
+                        ))
+                        .font(FontId::proportional(10.5))
+                        .color(ink3),
+                    );
+                }
                 ui.horizontal(|ui| {
                     if pill_button(ui, "Copy a report", false, false, dark).clicked() {
                         actions.copy_report = true;
@@ -1782,17 +2260,22 @@ pub struct DrawClick {
     pub clear: bool,
 }
 
-/// The first-run setup (a small modal window): welcome, model, voice, safety.
-/// It never sends anything; the consent screen still asks before the first
-/// frame. Settings > General can open it again from the start.
+/// The first-run setup (a small modal window), ported from the macOS app's
+/// onboarding flow: what is sent and to whom, the model (providers, keys,
+/// Demo), voice, permissions, and a practice dry-run. It never sends a frame;
+/// the consent screen of each session still asks before the first one, and
+/// the first-look dry run uses the Demo model in dry-run (no key, no act).
 pub fn draw_onboarding(ctx: &egui::Context, state: &mut AppState, actions: &mut PopoverActions) {
+    use crate::ui_state::KeySource;
     let dark = ctx.style().visuals.dark_mode;
     if !state.onboarding_open {
         return;
     }
     let ink = palette::INK.get(dark);
     let ink2 = palette::INK2.get(dark);
+    let ink3 = palette::INK3.get(dark);
     let mut open = true;
+    const STEPS: usize = 5;
     egui::Window::new("Welcome to Freefall")
         .collapsible(false)
         .resizable(false)
@@ -1801,102 +2284,355 @@ pub fn draw_onboarding(ctx: &egui::Context, state: &mut AppState, actions: &mut 
         .default_pos([4.0, 60.0])
         .open(&mut open)
         .show(ctx, |ui| {
-            let step = state.onboarding_step.min(3);
-            let mut s = state.settings.clone();
-            let before = s.clone();
-            match step {
-                0 => {
-                    ui.label(
-                        RichText::new("Freefall")
-                            .font(FontId::proportional(18.0))
-                            .strong()
+            ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                let step = state.onboarding_step.min(STEPS - 1);
+                let mut s = state.settings.clone();
+                let before = s.clone();
+                match step {
+                    0 => {
+                        // 1. What is sent and to whom (the disclosure gate).
+                        section_header(ui, "WHAT IS SENT", dark);
+                        let local = crate::ui_state::needs_no_key(&s.provider)
+                            || crate::ui_state::vendor_of(&s.provider).eq_ignore_ascii_case("ollama");
+                        let whom = if local {
+                            "the model on this computer only; nothing leaves this computer for the model".to_string()
+                        } else {
+                            let vendor = crate::ui_state::vendor_of(&s.provider);
+                            match vendor.to_ascii_lowercase().as_str() {
+                                "openrouter" => "OpenRouter".to_string(),
+                                "openai" => "OpenAI".to_string(),
+                                "anthropic" | "claude" => "Anthropic".to_string(),
+                                "gemini" | "google" => "Google".to_string(),
+                                "deepseek" => "DeepSeek".to_string(),
+                                "fake" => "the Demo model on this computer (it never acts)".to_string(),
+                                other => other.to_string(),
+                            }
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Freefall reads your screen, your voice and the text of the app you are using, and sends them to {whom}, while it is running. It asks before the first frame of each session and keeps asking the companies it names."
+                            ))
+                            .font(FontId::proportional(12.5))
                             .color(ink),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("An open-source computer-use companion. It shows what it would do first (dry-run), asks before risky steps, and never sends a frame before you accept who receives it.")
-                            .font(FontId::proportional(13.0))
-                            .color(ink),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Esc twice stops everything. The popover lives in the tray; Ctrl+Shift+Space shows it, hold Ctrl+Shift+M to talk.")
-                            .font(FontId::proportional(12.0))
-                            .color(ink2),
-                    );
-                }
-                1 => {
-                    section_header(ui, "MODEL", dark);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut s.provider)
-                            .hint_text("fake:demo (offline), ollama:qwen2.5vl:7b, or vendor:model")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.label(
-                        RichText::new("The Demo model (fake:demo) runs offline in dry-run only, so you can try the app without a key. A hosted model needs its API key in Settings > Model; the key stays in memory for this run.")
-                            .font(FontId::proportional(11.5))
-                            .color(ink2),
-                    );
-                }
-                2 => {
-                    section_header(ui, "VOICE", dark);
-                    ui.label(
-                        RichText::new("Speak by holding Ctrl+Shift+M, or turn on Live in the popover to stream the screen and microphone to a live model. Speech-to-text is chosen in Settings > Voice & safety check.")
-                            .font(FontId::proportional(12.0))
-                            .color(ink2),
-                    );
-                    ui.checkbox(&mut s.spoken_replies, "Speak answers and Live replies aloud");
-                    ui.label(
-                        RichText::new("Off by default. Answers are always written on screen; this reads them out loud too.")
-                            .font(FontId::proportional(11.5))
-                            .color(ink2),
-                    );
-                }
-                _ => {
-                    section_header(ui, "SAFETY", dark);
-                    ui.checkbox(&mut s.confirmations, "Ask before sending, deleting, paying or entering a password");
-                    ui.checkbox(&mut s.drive_consent, "Allow Drive mode (uses your real mouse and keyboard)");
-                    ui.checkbox(&mut s.memory_enabled, "Remember my recent tasks and stated preferences");
-                    ui.label(
-                        RichText::new("You can change all of this later in Settings. The first screen of a session still asks who receives your screen, voice and text before anything is sent.")
-                            .font(FontId::proportional(11.5))
-                            .color(ink2),
-                    );
-                }
-            }
-            if s != before {
-                state.settings = s;
-                actions.settings_changed = true;
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{}/4", step + 1))
-                        .font(FontId::proportional(11.0))
-                        .color(ink2),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if step < 3 {
-                        if pill_button(ui, "Next", true, true, dark).clicked() {
-                            actions.onboarding_next = true;
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Sharing: whole screen by default, or Private mode: one app only (its windows, blacked out everywhere else, and Freefall reads and acts in that app only).")
+                                .font(FontId::proportional(11.5))
+                                .color(ink2),
+                        );
+                        ui.checkbox(&mut s.private_mode, "Private mode: share one app only");
+                        if s.private_mode {
+                            let before_app = s.target_app.clone();
+                            egui::ComboBox::from_id_salt("freefall_onboard_app")
+                                .selected_text(if s.target_app.is_empty() {
+                                    "Pick a running app"
+                                } else {
+                                    s.target_app.as_str()
+                                })
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for name in &state.running_apps {
+                                        ui.selectable_value(&mut s.target_app, name.clone(), name);
+                                    }
+                                });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut s.target_app)
+                                    .hint_text("or type the app name, e.g. notepad")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if s.target_app != before_app {
+                                // Private mode with an app is a capture change for the next session.
+                                actions.settings_changed = true;
+                            }
                         }
-                    } else if pill_button(ui, "Finish", true, true, dark).clicked() {
-                        actions.close_onboarding = true;
+                        ui.label(
+                            RichText::new(format!(
+                                "Memory is {}: your recent tasks and stated preferences stay on this computer in ~/.freefall. Esc twice stops everything.",
+                                if s.memory_enabled { "on" } else { "off" }
+                            ))
+                            .font(FontId::proportional(11.0))
+                            .color(ink3),
+                        );
                     }
-                    if step > 0 && pill_button(ui, "Back", false, false, dark).clicked() {
-                        actions.onboarding_back = true;
+                    1 => {
+                        // 2. The agent: first look with no key, providers,
+                        // keys and the Demo model.
+                        section_header(ui, "AGENT", dark);
+                        ui.horizontal(|ui| {
+                            if pill_button(ui, "See it work first: try \u{201c}scroll down\u{201d}", true, false, dark).clicked()
+                            {
+                                actions.first_look = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("A dry run with no model, no key and no permission: the brain turns the words into a scroll. Nothing moves, nothing is captured and nothing leaves this computer.")
+                                .font(FontId::proportional(10.5))
+                                .color(ink3),
+                        );
+                        if let Some(done) = &state.first_look_done {
+                            ui.label(
+                                RichText::new(done)
+                                    .font(FontId::proportional(11.0))
+                                    .color(palette::LANDED.get(dark)),
+                            );
+                        }
+                        if let Some(err) = &state.first_look_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .font(FontId::proportional(11.0))
+                                    .color(palette::CUTAWAY.get(dark)),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        let selected = crate::keys::provider_of_spec(&s.provider)
+                            .map(|p| p.name)
+                            .unwrap_or("Custom");
+                        egui::ComboBox::from_id_salt("freefall_onboard_provider")
+                            .selected_text(selected)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                for p in crate::keys::PROVIDERS.iter() {
+                                    if ui.selectable_label(selected == p.name, p.name).clicked() {
+                                        actions.pick_provider = Some(p.name.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(p) = crate::keys::provider_of_spec(&s.provider) {
+                            ui.label(
+                                RichText::new(p.hint)
+                                    .font(FontId::proportional(10.5))
+                                    .color(ink3),
+                            );
+                            if p.vendor == "chatgpt" {
+                                let sign_in = crate::gpt_plan::state();
+                                ui.label(
+                                    RichText::new(sign_in.summary())
+                                        .font(FontId::proportional(11.0))
+                                        .color(if sign_in.usable() {
+                                            palette::LANDED.get(dark)
+                                        } else {
+                                            ink3
+                                        }),
+                                );
+                            }
+                        }
+                        if let Some(note) = state.demo_notice() {
+                            ui.label(
+                                RichText::new(note)
+                                    .font(FontId::proportional(11.0))
+                                    .color(palette::HOLD.get(dark)),
+                            );
+                        }
+                        // The key: check before saving, as in Settings.
+                        let needs_key =
+                            s.provider_spec().is_some() && !crate::ui_state::needs_no_key(s.provider_spec().unwrap());
+                        if needs_key {
+                            let vendor = crate::ui_state::vendor_of(&s.provider).to_ascii_lowercase();
+                            match state.key_source() {
+                                KeySource::Typed => {
+                                    ui.label(
+                                        RichText::new("Key: typed here, this run only.")
+                                            .font(FontId::proportional(11.0))
+                                            .color(palette::LANDED.get(dark)),
+                                    );
+                                }
+                                KeySource::Saved => {
+                                    ui.label(
+                                        RichText::new("Key: saved in ~/.freefall/keys.json.")
+                                            .font(FontId::proportional(11.0))
+                                            .color(palette::LANDED.get(dark)),
+                                    );
+                                }
+                                KeySource::Env(name) => {
+                                    ui.label(
+                                        RichText::new(format!("Key: from ${name} in this environment."))
+                                            .font(FontId::proportional(11.0))
+                                            .color(palette::LANDED.get(dark)),
+                                    );
+                                }
+                                KeySource::None => {
+                                    ui.label(
+                                        RichText::new("Paste the key: it is checked with one free request before it is saved.")
+                                            .font(FontId::proportional(11.0))
+                                            .color(palette::HOLD.get(dark)),
+                                    );
+                                }
+                            }
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut state.api_key.value)
+                                    .hint_text("Paste the API key")
+                                    .password(true)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                state.api_key.vendor = vendor.clone();
+                                state.key_check = None;
+                            }
+                            ui.horizontal(|ui| {
+                                let can = !state.api_key.value.trim().is_empty() && !state.key_checking;
+                                if ui.add_enabled(can, egui::Button::new("Save key")).clicked() {
+                                    actions.key_save = Some((vendor.clone(), state.api_key.value.trim().to_string()));
+                                }
+                                if state.keys.get(&vendor).is_some()
+                                    && ui.button("Remove saved key").clicked()
+                                {
+                                    actions.key_remove = Some(vendor.clone());
+                                }
+                            });
+                            if let Some(msg) = &state.key_check {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .font(FontId::proportional(11.0))
+                                        .color(if msg.contains("refused") || msg.contains("Could not") {
+                                            palette::CUTAWAY.get(dark)
+                                        } else {
+                                            palette::LANDED.get(dark)
+                                        }),
+                                );
+                            }
+                        }
                     }
+                    2 => {
+                        // 3. Permissions: what the system may ask for, and
+                        // the stop keys.
+                        section_header(ui, "PERMISSIONS", dark);
+                        ui.label(
+                            RichText::new("Freefall asks each system only for what it needs:")
+                                .font(FontId::proportional(12.0))
+                                .color(ink),
+                        );
+                        for (name, why) in [
+                            ("Screen capture", "reads the screen while a session shares it; never stored."),
+                            ("Accessibility (Private mode)", "reads only the bound app's element names for acting; never password fields."),
+                            ("Input (Drive mode only)", "moves the real mouse and keyboard, and only after you allow Drive mode and confirm it again."),
+                            ("Microphone", "opens while you hold the talk keys or Live is on; it asks the system the first time."),
+                        ] {
+                            ui.label(
+                                RichText::new(format!("• {name}: {why}"))
+                                    .font(FontId::proportional(11.0))
+                                    .color(ink2),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Nothing is asked for until you use a feature that needs it. On Linux the desktop may ask for screen sharing through its portal; on Windows no permission prompt is needed for capture.")
+                                .font(FontId::proportional(10.5))
+                                .color(ink3),
+                        );
+                        ui.checkbox(
+                            &mut s.confirmations,
+                            "Ask before sending, deleting, paying or entering a password",
+                        );
+                        ui.checkbox(&mut s.drive_consent, "Allow Drive mode (uses your real mouse and keyboard)");
+                        ui.label(
+                            RichText::new("Esc twice always stops everything and cannot be changed. Confirm / cancel: Return and Esc on the pill.")
+                                .font(FontId::proportional(10.5))
+                                .color(ink3),
+                        );
+                    }
+                    3 => {
+                        // 4. Voice.
+                        section_header(ui, "VOICE", dark);
+                        ui.label(
+                            RichText::new("Speak by holding Ctrl+Shift+M, or turn on Live in the popover to stream the screen and microphone to a live model. Speech-to-text is chosen in Settings > Voice.")
+                                .font(FontId::proportional(12.0))
+                                .color(ink2),
+                        );
+                        ui.checkbox(&mut s.spoken_replies, "Speak answers and Live replies aloud");
+                        ui.label(
+                            RichText::new("Off by default. Answers are always written on screen; this reads them out loud too.")
+                                .font(FontId::proportional(11.0))
+                                .color(ink3),
+                        );
+                        ui.horizontal(|ui| {
+                            if pill_button(ui, "Play a test reply", false, false, dark).clicked() {
+                                actions.test_voice = true;
+                            }
+                            ui.label(
+                                RichText::new("One sample line in the picked voice.")
+                                    .font(FontId::proportional(10.5))
+                                    .color(ink3),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Speech recognition on this computer (Parakeet, Whisper) can be downloaded later in Settings > Voice; until then the speech-to-text you pick there (or the brain's setting) is used.")
+                                .font(FontId::proportional(10.5))
+                                .color(ink3),
+                        );
+                    }
+                    _ => {
+                        // 5. Practice & finish.
+                        section_header(ui, "PRACTICE", dark);
+                        ui.label(
+                            RichText::new("A dry run on your own screen looks and plans, and clicks nothing. Pick a real model above; the Demo model stays in dry-run only.")
+                                .font(FontId::proportional(12.0))
+                                .color(ink2),
+                        );
+                        ui.horizontal(|ui| {
+                            if pill_button(ui, "Try a dry run (nothing changes)", false, false, dark).clicked() {
+                                actions.first_look = true;
+                            }
+                        });
+                        if let Some(done) = &state.first_look_done {
+                            ui.label(
+                                RichText::new(done)
+                                    .font(FontId::proportional(11.0))
+                                    .color(palette::LANDED.get(dark)),
+                            );
+                        }
+                        if let Some(err) = &state.first_look_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .font(FontId::proportional(11.0))
+                                    .color(palette::CUTAWAY.get(dark)),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("You can change all of this later in Settings: General, Voice, Models, Safety, Shortcuts, Privacy and About.")
+                                .font(FontId::proportional(10.5))
+                                .color(ink3),
+                        );
+                        ui.checkbox(&mut s.memory_enabled, "Remember my recent tasks and stated preferences");
+                    }
+                }
+                if s != before {
+                    state.settings = s;
+                    actions.settings_changed = true;
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}/{}", step + 1, STEPS))
+                            .font(FontId::proportional(11.0))
+                            .color(ink2),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if step + 1 < STEPS {
+                            if pill_button(ui, "Next", true, true, dark).clicked() {
+                                actions.onboarding_next = true;
+                            }
+                        } else if pill_button(ui, "Finish", true, true, dark).clicked() {
+                            actions.close_onboarding = true;
+                        }
+                        if step > 0 && pill_button(ui, "Back", false, false, dark).clicked() {
+                            actions.onboarding_back = true;
+                        }
+                    });
                 });
             });
         });
     if !open || actions.close_onboarding {
         state.onboarding_open = false;
         state.settings.onboarded = true;
+        state.onboarding_step = 0;
         actions.settings_changed = true;
         actions.close_onboarding = false;
     }
     if actions.onboarding_next {
-        state.onboarding_step = (state.onboarding_step + 1).min(3);
+        state.onboarding_step = (state.onboarding_step + 1).min(STEPS - 1);
         actions.onboarding_next = false;
     }
     if actions.onboarding_back {

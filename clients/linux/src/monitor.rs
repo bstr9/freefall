@@ -27,6 +27,20 @@ pub const XI_RAW_MOTION: u16 = 17;
 /// One raw XI2 event to a user event. `escape` are the keycodes that carry
 /// the Escape keysym; `xtest` the XTest slave device ids.
 pub fn from_raw(evtype: u16, detail: u32, sourceid: u16, escape: &[u32], xtest: &[u16], t: f64) -> Option<UserEvent> {
+    from_raw_at(evtype, detail, sourceid, escape, xtest, t, None)
+}
+
+/// [`from_raw`] with the pointer location (root coordinates) when known,
+/// used by the pointer tolerance rule (Assistive: 48 points of travel).
+pub fn from_raw_at(
+    evtype: u16,
+    detail: u32,
+    sourceid: u16,
+    escape: &[u32],
+    xtest: &[u16],
+    t: f64,
+    pt: Option<(f64, f64)>,
+) -> Option<UserEvent> {
     let kind = match evtype {
         XI_RAW_KEY_PRESS => UserEventKind::KeyDown {
             escape: escape.contains(&detail),
@@ -40,7 +54,8 @@ pub fn from_raw(evtype: u16, detail: u32, sourceid: u16, escape: &[u32], xtest: 
         _ => return None,
     };
     let tag = if xtest.contains(&sourceid) { EVENT_TAG } else { 0 };
-    Some(UserEvent { kind, tag, t })
+    let (x, y) = pt.unzip();
+    Some(UserEvent { kind, tag, t, x, y })
 }
 
 /// XTest devices are named "Virtual core XTEST pointer" / "... keyboard".
@@ -108,11 +123,7 @@ pub fn bind_error(err: String, app_id: &str, registered: &Result<(), String>) ->
 /// which stops everything. How a stop reaches the session through
 /// `RunHooks.user_events`.
 pub fn stop_events(t: f64) -> [UserEvent; 2] {
-    let esc = UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
-        t,
-    };
+    let esc = UserEvent::at(UserEventKind::KeyDown { escape: true }, 0, t);
     [esc, esc]
 }
 
@@ -181,6 +192,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_motion_carries_the_location_for_the_tolerance_rule() {
+        // The root coordinates from the XI2 valuators reach the event.
+        let ev = from_raw_at(XI_RAW_MOTION, 0, 4, &[9], &[], 2.0, Some((120.0, 240.5))).unwrap();
+        assert_eq!(ev.kind, UserEventKind::MouseMove);
+        assert_eq!((ev.x, ev.y), (Some(120.0), Some(240.5)));
+        // Without a location (keys, buttons) the fields stay None.
+        let click = from_raw(XI_RAW_BUTTON_PRESS, 1, 4, &[9], &[], 2.1).unwrap();
+        assert_eq!((click.x, click.y), (None, None));
+        // Assistive tolerance uses that travel: drift under 48 points is ignored.
+        let mut a = InputArbiter::new();
+        a.tolerance = freefall_client_core::safety::PointerTolerance::Assistive;
+        let mv = |t: f64, x: f64| from_raw_at(XI_RAW_MOTION, 0, 4, &[9], &[], t, Some((x, 0.0))).unwrap();
+        assert_eq!(a.observe(mv(0.0, 0.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(0.1, 10.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(0.2, 20.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(0.3, 60.0), true), Decision::Interrupt);
+    }
+
+    #[test]
     fn the_portal_app_id_defaults_and_can_be_overridden() {
         assert_eq!(app_id(None), DEFAULT_APP_ID);
         assert_eq!(app_id(Some("  ".into())), DEFAULT_APP_ID);
@@ -244,11 +274,7 @@ mod tests {
         // A single real Esc earlier does not change the outcome.
         let mut a = InputArbiter::new();
         assert!(!kills(
-            &[UserEvent {
-                kind: UserEventKind::KeyDown { escape: true },
-                tag: 0,
-                t: 99.0
-            }],
+            &[UserEvent::at(UserEventKind::KeyDown { escape: true }, 0, 99.0)],
             &mut a
         ));
         tx.send(shortcut_activated(STOP_SHORTCUT_ID).unwrap()).unwrap();

@@ -49,11 +49,7 @@ pub fn pumped(get_message: i32) -> Pumped {
 /// When the hook thread dies, Esc twice can no longer be seen: the session
 /// stops as if the user pressed it (fail-safe), and the run ends.
 pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
-    let esc = |t| UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
-        t,
-    };
+    let esc = |t| UserEvent::at(UserEventKind::KeyDown { escape: true }, 0, t);
     [esc(t), esc(t + 0.01)]
 }
 
@@ -77,15 +73,12 @@ pub fn keyboard(wparam: u32, vk: u32, extra: usize, t: f64) -> Option<UserEvent>
         WM_KEYUP | WM_SYSKEYUP => UserEventKind::KeyUp,
         _ => return None,
     };
-    Some(UserEvent {
-        kind,
-        tag: extra as i64,
-        t,
-    })
+    Some(UserEvent::at(kind, extra as i64, t))
 }
 
-/// MSLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
-pub fn mouse(wparam: u32, extra: usize, t: f64) -> Option<UserEvent> {
+/// MSLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo; `pt` is the
+/// pointer position (physical pixels), used by the pointer tolerance rule.
+pub fn mouse(wparam: u32, extra: usize, pt: Option<(f64, f64)>, t: f64) -> Option<UserEvent> {
     let kind = match wparam {
         WM_MOUSEMOVE => UserEventKind::MouseMove,
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => UserEventKind::MouseDown,
@@ -93,10 +86,13 @@ pub fn mouse(wparam: u32, extra: usize, t: f64) -> Option<UserEvent> {
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => UserEventKind::Scroll,
         _ => return None,
     };
+    let (x, y) = pt.unzip();
     Some(UserEvent {
         kind,
         tag: extra as i64,
         t,
+        x,
+        y,
     })
 }
 
@@ -134,19 +130,19 @@ mod tests {
     fn user_clicks_take_over_and_unknown_messages_are_skipped() {
         let mut a = InputArbiter::new();
         assert_eq!(
-            a.observe(mouse(WM_LBUTTONDOWN, 0, 1.0).unwrap(), true),
+            a.observe(mouse(WM_LBUTTONDOWN, 0, None, 1.0).unwrap(), true),
             Decision::Interrupt
         );
         assert_eq!(
-            a.observe(mouse(WM_LBUTTONDOWN, EXTRA_INFO, 1.1).unwrap(), true),
+            a.observe(mouse(WM_LBUTTONDOWN, EXTRA_INFO, None, 1.1).unwrap(), true),
             Decision::Ignore
         );
         assert_eq!(
             keyboard(WM_SYSKEYDOWN, 0x12, 0, 0.0).unwrap().kind,
             UserEventKind::KeyDown { escape: false }
         );
-        assert_eq!(mouse(WM_MOUSEHWHEEL, 0, 0.0).unwrap().kind, UserEventKind::Scroll);
-        assert!(mouse(0x0999, 0, 0.0).is_none());
+        assert_eq!(mouse(WM_MOUSEHWHEEL, 0, None, 0.0).unwrap().kind, UserEventKind::Scroll);
+        assert!(mouse(0x0999, 0, None, 0.0).is_none());
         assert!(keyboard(0x0999, VK_ESCAPE, 0, 0.0).is_none());
     }
 
@@ -155,14 +151,14 @@ mod tests {
         let user = |e: Option<UserEvent>| counts_as_user_input(&e.unwrap());
         assert!(user(keyboard(WM_KEYDOWN, VK_ESCAPE, 0, 0.0)));
         assert!(user(keyboard(WM_SYSKEYDOWN, 0x12, 0, 0.0)));
-        assert!(user(mouse(WM_RBUTTONDOWN, 0, 0.0)));
-        assert!(user(mouse(WM_MOUSEWHEEL, 0, 0.0)));
+        assert!(user(mouse(WM_RBUTTONDOWN, 0, None, 0.0)));
+        assert!(user(mouse(WM_MOUSEWHEEL, 0, None, 0.0)));
         // The agent's own typing is tagged and never stops itself.
         assert!(!user(keyboard(WM_KEYDOWN, 0x41, EXTRA_INFO, 0.0)));
-        assert!(!user(mouse(WM_LBUTTONDOWN, EXTRA_INFO, 0.0)));
+        assert!(!user(mouse(WM_LBUTTONDOWN, EXTRA_INFO, None, 0.0)));
         // Releases and a bumped mouse do not count.
         assert!(!user(keyboard(WM_KEYUP, 0x10, 0, 0.0)));
-        assert!(!user(mouse(WM_LBUTTONUP, 0, 0.0)));
-        assert!(!user(mouse(WM_MOUSEMOVE, 0, 0.0)));
+        assert!(!user(mouse(WM_LBUTTONUP, 0, None, 0.0)));
+        assert!(!user(mouse(WM_MOUSEMOVE, 0, None, 0.0)));
     }
 }

@@ -130,6 +130,7 @@ fn run_ui(a: Args, raw: Vec<String>, hidden: bool) -> i32 {
             },
         ),
         poll_pointer: Some(Box::new(windows_pointer)),
+        list_apps: Some(Box::new(running_apps)),
     };
     let initial = freefall_ui::InitialSettings {
         mode: a.mode,
@@ -220,4 +221,21 @@ fn windows_pointer() -> Option<(f64, f64)> {
 #[cfg(not(windows))]
 fn windows_pointer() -> Option<(f64, f64)> {
     None
+}
+
+/// Running apps for the pickers: the process image names of the visible
+/// top-level windows (explorer and Freefall left out), sorted.
+#[cfg(windows)]
+fn running_apps() -> Vec<String> {
+    let raws = freefall_windows::win::probe::raw_windows();
+    freefall_windows::winlist::running_apps(
+        &raws,
+        &freefall_windows::win::probe::image_path,
+        &freefall_windows::win::probe::title,
+    )
+}
+
+#[cfg(not(windows))]
+fn running_apps() -> Vec<String> {
+    Vec::new()
 }

@@ -38,6 +38,8 @@ pub struct Hooks {
     pub open: OpenHook,
     /// The pointer in client coordinates (physical pixels on Windows), if readable.
     pub poll_pointer: Option<PointerPoll>,
+    /// Running apps for the Private-mode and notes pickers (process names).
+    pub list_apps: Option<Box<dyn FnMut() -> Vec<String> + Send>>,
 }
 
 /// The settings the UI starts with (from the command line or stored state).
@@ -183,6 +185,7 @@ pub struct FreefallApp {
     tray_status: Option<tray_icon::menu::MenuItem>,
     tray_pause: Option<tray_icon::menu::CheckMenuItem>,
     tray_buddy: Option<tray_icon::menu::CheckMenuItem>,
+    tray_update: Option<tray_icon::menu::MenuItem>,
     _hotkey: Option<global_hotkey::GlobalHotKeyManager>,
     hotkey_id: u32,
     window_rect: Option<[f32; 4]>,
@@ -222,9 +225,27 @@ pub struct FreefallApp {
     /// only when they really changed.
     registered_shortcuts: (String, String, String),
     /// The update check's running thread answer (`check`, note).
-    update_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Last daily update check (Unix seconds): at most one a day when enabled.
     last_update_check: Option<f64>,
+    /// Background key check: (vendor, key, save?) -> verdict.
+    key_check_rx: Option<std::sync::mpsc::Receiver<(String, String, bool, crate::keys::KeyVerdict)>>,
+    /// Background update work: check or download (progress through the state).
+    update_work: Option<std::sync::mpsc::Receiver<UpdateDone>>,
+    /// The download progress channel (updated by the worker).
+    update_progress: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Background local speech model install/remove/status.
+    speech_rx: Option<SpeechRx>,
+    speech_child: Option<std::process::Child>,
+    /// The last apps list refresh (Unix seconds).
+    last_apps_refresh: Option<f64>,
+    /// The notes config check (`notes --json list`): the brain's `enabled`.
+    notes_cli_rx: Option<std::sync::mpsc::Receiver<Option<bool>>>,
+    /// A first-look dry run is running: when it started and whether the
+    /// request went out after consent.
+    first_look_start: Option<Instant>,
+    first_look_session: bool,
+    first_look_sent: bool,
+    reconnect_after_first_look: bool,
     /// Started at login: hide the root viewport after the first frame.
     start_hidden: bool,
     /// The confirmation countdown last sent to the running session.
@@ -235,10 +256,10 @@ pub struct FreefallApp {
     mic_level: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The pointer when push to talk started (for a spoken "click").
     talk_pointer: (f64, f64),
-    /// Spoken replies for `say` lines (Windows: SAPI; Linux: spd-say).
+    /// Spoken replies for `say` lines (Windows: SAPI or OpenAI; Linux: spd-say or OpenAI).
     speech: crate::speech::Speech,
-    /// Plays the Live agent's `voice_out` PCM16 frames.
-    player: crate::speech::PcmPlayer,
+    /// Plays the Live agent's `voice_out` PCM16 frames and the cloud voice.
+    player: std::sync::Arc<crate::speech::PcmPlayer>,
     /// The memory context last sent to the current session (`memory.set`).
     memory_sent: String,
     /// The memory context the UI wants sent (Settings memory on/off).
@@ -250,6 +271,7 @@ pub struct FreefallApp {
 struct HooksState {
     open: OpenHook,
     poll_pointer: Option<PointerPoll>,
+    list_apps: Option<Box<dyn FnMut() -> Vec<String> + Send>>,
 }
 
 struct SessionHandle {
@@ -311,6 +333,11 @@ impl FreefallApp {
         if !state.settings.onboarded && !loaded {
             state.onboarding_open = true;
         }
+        let keys = state.keys.clone();
+        let initial_speech = speech_settings_of(&state.settings, &keys);
+        let initial_voice_key = speech_key_of(&state.settings, &keys);
+        let player = std::sync::Arc::new(crate::speech::PcmPlayer::new());
+        let speech = crate::speech::Speech::with(initial_speech, initial_voice_key, player.clone());
 
         FreefallApp {
             state,
@@ -318,6 +345,7 @@ impl FreefallApp {
             hooks: HooksState {
                 open: hooks.open,
                 poll_pointer: hooks.poll_pointer,
+                list_apps: hooks.list_apps,
             },
             session: None,
             overlays: Vec::new(),
@@ -326,6 +354,7 @@ impl FreefallApp {
             tray_status: None,
             tray_pause: None,
             tray_buddy: None,
+            tray_update: None,
             _hotkey: hotkey,
             hotkey_id,
             window_rect: None,
@@ -349,15 +378,25 @@ impl FreefallApp {
             talk_hotkey_id,
             stop_hotkey_id,
             registered_shortcuts: shortcuts,
-            update_rx: None,
             last_update_check: None,
+            key_check_rx: None,
+            update_work: None,
+            update_progress: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            speech_rx: None,
+            speech_child: None,
+            last_apps_refresh: None,
+            notes_cli_rx: None,
+            first_look_start: None,
+            first_look_session: false,
+            first_look_sent: false,
+            reconnect_after_first_look: false,
             start_hidden,
             countdown_sent,
             mic: None,
             mic_level: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             talk_pointer: (0.0, 0.0),
-            speech: crate::speech::Speech::new(),
-            player: crate::speech::PcmPlayer::new(),
+            speech,
+            player,
             memory_sent: String::new(),
             memory_want: String::new(),
             overlays_excluded: None,
@@ -400,6 +439,7 @@ impl FreefallApp {
             routines: self.state.routines.catalog(),
             app_notes: s.app_notes,
             confirm_countdown: Some(crate::ui_state::clamp_countdown(s.confirm_countdown) as f64),
+            pointer_tolerance: s.pointer_tolerance,
         };
         self.memory_sent.clear();
         self.memory_want = self.state.memory_context();
@@ -456,6 +496,9 @@ impl FreefallApp {
                     self.reconnect_at = None;
                     self.state.connected(&created);
                     self.set_overlays(&displays);
+                    if self.first_look_session && !self.first_look_sent && self.consent.is_none() {
+                        self.send_first_look(ctx);
+                    }
                     self.state
                         .note(format!("session {} with {}", created.session, created.brain));
                     self.model.set_state(crate::buddy::BuddyState::Idle, None, now);
@@ -466,6 +509,9 @@ impl FreefallApp {
                 UiMsg::Started => {
                     self.consent = None;
                     self.state.note("consent: accepted");
+                    if self.first_look_session && !self.first_look_sent {
+                        self.send_first_look(ctx);
+                    }
                 }
                 UiMsg::Note(line) => {
                     self.state.note(line);
@@ -595,7 +641,18 @@ impl FreefallApp {
                 self.model.show_error(&e.message, now);
                 self.model.say(&e.message, now);
             }
-            BrainEvent::TaskUpdated(_) => {
+            BrainEvent::TaskUpdated(t) => {
+                if self.first_look_session && t.state == "done" {
+                    self.first_look_sent = false;
+                    self.first_look_session = false;
+                    let ms = self.first_look_start.map(|s| s.elapsed().as_millis()).unwrap_or(0);
+                    self.state.first_look_done = Some(format!(
+                        "Done in {ms} ms: \u{201c}scroll down\u{201d} became a scroll, with no model. Dry run, nothing moved."
+                    ));
+                    // Back to the user's own choices for the next connect.
+                    self.reconnect_after_first_look = true;
+                    return;
+                }
                 // A task finished: the companion lands ("Done").
                 if let Some(t) = self.state.tasks.first() {
                     if t.state == "done" {
@@ -820,9 +877,10 @@ impl FreefallApp {
             // Drawings visible / hide overlay and memory/toggles that do not
             // restart the brain: apply them to the running session.
             self.memory_want = self.state.memory_context();
-            if self.state.settings.spoken_replies {
-                // nothing to start; speaks on the next say
-            } else {
+            let sp = speech_settings_of(&self.state.settings, &self.state.keys);
+            let key = speech_key_of(&self.state.settings, &self.state.keys);
+            self.speech.configure(sp, key);
+            if !self.state.settings.spoken_replies {
                 self.speech.stop();
                 self.player.stop();
             }
@@ -886,6 +944,86 @@ impl FreefallApp {
         if actions.check_updates {
             self.check_updates(ctx);
         }
+        if actions.update_action {
+            self.update_action(ctx);
+        }
+        if let Some(name) = actions.pick_provider {
+            let p = crate::keys::provider_by_name(&name);
+            let model = self.state.preselected_model(p.name);
+            self.state.settings.provider = crate::keys::provider_spec(p.name, &model);
+            self.state.api_key.value.clear();
+            self.state.api_key.vendor = p.vendor.to_string();
+            self.state.key_check = None;
+            self.last_settings_mode = self.state.settings.mode;
+            self.save_settings_now();
+            if self.state.status == ConnectionStatus::Connected {
+                self.state.note("restarting with the new settings");
+                self.connect(ctx);
+            }
+        }
+        if let Some((vendor, key)) = actions.key_save {
+            self.start_key_check(ctx, vendor, key, true);
+        }
+        if let Some((vendor, key)) = actions.key_check {
+            self.start_key_check(ctx, vendor, key, false);
+        }
+        if let Some(vendor) = actions.key_remove {
+            if let Err(e) = self.state.keys.remove(&vendor) {
+                self.state.note(e.clone());
+                self.state.key_check = Some(e);
+            } else {
+                self.state.key_check = Some("Saved key removed.".into());
+                self.state.note("saved key removed");
+            }
+        }
+        if actions.test_voice {
+            self.play_test_reply();
+        }
+        if let Some(id) = actions.speech_install {
+            self.start_speech_install(ctx, &id);
+        }
+        if let Some(id) = actions.speech_remove {
+            self.start_speech_remove(ctx, &id);
+        }
+        if actions.speech_cancel {
+            if let Some(mut child) = self.speech_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.speech_rx = None;
+                if let Some(id) = self.state.speech_working.take() {
+                    self.state
+                        .speech_states
+                        .insert(id, crate::ui_state::SpeechModelState::Missing);
+                }
+                self.state.note("speech model download cancelled");
+            }
+        }
+        if actions.speech_refresh {
+            self.refresh_speech_status(ctx);
+        }
+        if let Some(app) = actions.ask_remove_note {
+            self.state.pending_remove_note = Some(app);
+        }
+        if actions.confirm_remove_note {
+            if let Some(app) = self.state.pending_remove_note.take() {
+                self.state.remove_notes(&app);
+            }
+        }
+        if actions.cancel_remove_note {
+            self.state.pending_remove_note = None;
+        }
+        if actions.pointer_tolerance_changed {
+            self.send(UiCmd::SetPointerTolerance(self.state.settings.pointer_tolerance));
+        }
+        if actions.speed_changed {
+            self.model.set_speed(self.state.settings.companion_speed);
+        }
+        if actions.refresh_apps {
+            self.refresh_apps();
+        }
+        if actions.first_look {
+            self.start_first_look(ctx);
+        }
         if actions.launch_at_login_changed {
             match crate::autostart::set(self.state.settings.launch_at_login) {
                 Ok(note) => {
@@ -931,6 +1069,7 @@ impl FreefallApp {
         let key = match self.state.key_source() {
             crate::ui_state::KeySource::None => "not-needed",
             crate::ui_state::KeySource::Typed => "typed",
+            crate::ui_state::KeySource::Saved => "saved",
             crate::ui_state::KeySource::Env(_) => "env",
         };
         let last = self.state.tasks.first().map(|t| crate::report::LastTask {
@@ -971,48 +1110,629 @@ impl FreefallApp {
         crate::report::text(&facts, &logs, &secrets, &home)
     }
 
-    /// "Check for updates": ask the brain (`freefall update check --json`)
-    /// without downloading anything. Runs off the UI thread; the answer is
-    /// shown in Settings > Startup.
-    fn check_updates(&mut self, ctx: &egui::Context) {
-        if self.update_rx.is_some() {
+    /// Start the key check (and save on success): one free request to the
+    /// company via `http::get`; the key never logs or is written anywhere
+    /// unless the check passes and saving was asked.
+    fn start_key_check(&mut self, ctx: &egui::Context, vendor: String, key: String, save: bool) {
+        if self.key_check_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.update_rx = Some(rx);
-        self.state.update_note = Some("Checking…".into());
+        let (tx, rx) = channel::<(String, String, bool, crate::keys::KeyVerdict)>();
+        self.key_check_rx = Some(rx);
+        self.state.key_checking = true;
+        self.state.key_check = Some("Checking the key…".into());
         let ctx2 = ctx.clone();
-        let open = self.hooks.open.clone();
-        let brain_url = self.state.settings.brain_url.clone();
+        let allow_cleartext = std::env::var("FREEFALL_ALLOW_CLEARTEXT_BASE_URL").as_deref() == Ok("1");
         std::thread::spawn(move || {
-            let answer = update_check_note(&open, &brain_url);
-            let _ = tx.send(answer);
+            let custom = std::env::var(format!(
+                "FREEFALL_{}_BASE_URL",
+                vendor.to_ascii_uppercase().replace('-', "_")
+            ))
+            .ok();
+            let verdict = match crate::keys::check_plan(&vendor, &key, custom.as_deref(), allow_cleartext) {
+                Some(plan) => crate::keys::run_check(&plan),
+                // A custom base URL the brain would refuse: not sent the key.
+                None if custom.is_some() => crate::keys::KeyVerdict::NotVerified,
+                None => crate::keys::KeyVerdict::Unreachable,
+            };
+            let _ = tx.send((vendor, key, save, verdict));
             ctx2.request_repaint();
         });
     }
 
-    fn poll_updates(&mut self) {
-        let Some(rx) = self.update_rx.take() else { return };
+    fn poll_key_check(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.key_check_rx.take() else { return };
         match rx.try_recv() {
-            Ok(v) => {
-                match &v {
-                    Ok(_) => {
-                        self.last_update_check = Some(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64())
-                                .unwrap_or(0.0),
-                        )
+            Ok((vendor, key, save, verdict)) => {
+                self.state.key_checking = false;
+                if save && verdict.saves() {
+                    match self.state.keys.set(&vendor, &key) {
+                        Ok(()) => {
+                            // Saved: the key field clears; the brain restarts
+                            // with the new key on the next connect.
+                            self.state.api_key.value.clear();
+                            self.state.api_key.vendor = vendor.clone();
+                            self.state.key_check = Some(verdict.message().to_string());
+                            self.state.note("key checked and saved");
+                            self.save_settings_now();
+                            if self.state.status == ConnectionStatus::Connected {
+                                self.state.note("restarting with the new settings");
+                                self.connect(ctx);
+                            }
+                        }
+                        Err(e) => self.state.key_check = Some(e),
                     }
-                    Err(e) => self.state.note(format!("update check: {e}")),
+                } else {
+                    self.state.key_check = Some(verdict.message().to_string());
+                    if save {
+                        self.state.note(format!("key not saved: {}", verdict.message()));
+                    }
                 }
-                self.state.update_note = Some(v.unwrap_or_else(|e| e));
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.update_rx = Some(rx);
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.key_check_rx = Some(rx),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.state.key_checking = false,
         }
+    }
+
+    /// "Play a test reply": one fixed line in the picked voice, no microphone
+    /// and no brain (the macOS app's `playTestReply`).
+    fn play_test_reply(&mut self) {
+        const TEST: &str = "Hi, I'm Freefall. Hold the talk keys and tell me what to do.";
+        let mut sp = speech_settings_of(&self.state.settings, &self.state.keys);
+        sp.enabled = true;
+        let key = speech_key_of(&self.state.settings, &self.state.keys);
+        self.speech.configure(sp, key);
+        self.speech.speak(TEST);
+        self.state.note("voice: test reply");
+    }
+
+    /// Ask the brain's `notes --json list` whether its config sends notes
+    /// (`enabled`), off a background thread.
+    fn notes_cli_check(&mut self, ctx: &egui::Context) {
+        if self.notes_cli_rx.is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap_or_default();
+        let Some(python) = crate::update::bundled_python(&exe) else {
+            self.state.notes_enabled = Some(true);
+            return;
+        };
+        let (tx, rx) = channel::<Option<bool>>();
+        self.notes_cli_rx = Some(rx);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let enabled = crate::notes_cli::run(&python, "list", None, None)
+                .ok()
+                .map(|a| a.enabled);
+            let _ = tx.send(enabled);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Ask the brain for the local speech models' status (`speech-model
+    /// status`): one line per model. Runs in a background thread.
+    fn refresh_speech_status(&mut self, ctx: &egui::Context) {
+        if self.speech_rx.is_some() || self.state.speech_working.is_some() {
+            return;
+        }
+        let Ok(mut cmd) = crate::update::python_command(&["speech-model", "status"]) else {
+            self.state.speech_runtime = Some("unavailable".into());
+            for m in crate::ui_state::SPEECH_MODELS.iter() {
+                self.state
+                    .speech_states
+                    .insert(m.id.to_string(), crate::ui_state::SpeechModelState::Unavailable);
+            }
+            return;
+        };
+        let (tx, rx) = channel::<SpeechDone>();
+        self.speech_rx = Some(SpeechRx::One(rx));
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let out = cmd.output();
+            let _ = tx.send(SpeechDone::Status(
+                out.ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()),
+            ));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Download one local speech model (`speech-model install <id>`): the
+    /// progress lines update the row; the brain checks every file's SHA-256.
+    fn start_speech_install(&mut self, ctx: &egui::Context, id: &str) {
+        if self.speech_rx.is_some() {
+            return;
+        }
+        if crate::ui_state::speech_model_named(id).is_none() {
+            return;
+        }
+        let Ok(mut cmd) = crate::update::python_command(&["speech-model", "install", id]) else {
+            self.state.speech_removal_error = Some("The bundled brain was not found next to the app.".into());
+            return;
+        };
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            self.state.speech_removal_error = Some("The speech model download did not start.".into());
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            return;
+        };
+        self.speech_child = Some(child);
+        let (tx, rx) = channel::<SpeechDone>();
+        self.speech_rx = Some(SpeechRx::One(rx));
+        let ctx2 = ctx.clone();
+        let id = id.to_string();
+        let worker_id = id.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let id = worker_id;
+            let mut last = -1i32;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let line = line.trim().to_string();
+                if let Some(rest) = line.strip_prefix("progress ") {
+                    if let Ok(p) = rest.trim().parse::<f64>() {
+                        let pct = (p * 100.0) as i32;
+                        if pct != last {
+                            last = pct;
+                            let _ = tx.send(SpeechDone::Progress(id.clone(), p.clamp(0.0, 1.0)));
+                            ctx2.request_repaint();
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("error ") {
+                    let _ = tx.send(SpeechDone::Failed(id.clone(), rest.to_string()));
+                    ctx2.request_repaint();
+                } else if line == "ready" {
+                    let _ = tx.send(SpeechDone::Ready(id.clone()));
+                }
+            }
+            let _ = tx.send(SpeechDone::Exited(id));
+            ctx2.request_repaint();
+        });
+        self.state.speech_working = Some(id.to_string());
+        self.state
+            .speech_states
+            .insert(id.to_string(), crate::ui_state::SpeechModelState::Downloading(0.0));
+        self.state.speech_removal_error = None;
+    }
+
+    /// Remove a local speech model (`speech-model remove <id>`).
+    fn start_speech_remove(&mut self, ctx: &egui::Context, id: &str) {
+        if self.speech_rx.is_some() {
+            return;
+        }
+        let Ok(mut cmd) = crate::update::python_command(&["speech-model", "remove", id]) else {
+            self.state.speech_removal_error = Some("The bundled brain was not found next to the app.".into());
+            return;
+        };
+        let (tx, rx) = channel::<SpeechDone>();
+        self.speech_rx = Some(SpeechRx::One(rx));
+        let id = id.to_string();
+        let id2 = id.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let out = cmd.output();
+            let ok = out.as_ref().is_ok_and(|o| o.status.success());
+            let text = out
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let _ = tx.send(SpeechDone::Removed(id2, ok, text));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_speech(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.speech_rx.take() else { return };
+        let SpeechRx::One(rx) = rx;
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok(SpeechDone::Progress(id, p)) => {
+                    self.state
+                        .speech_states
+                        .insert(id, crate::ui_state::SpeechModelState::Downloading(p));
+                }
+                Ok(SpeechDone::Ready(id)) => {
+                    self.state
+                        .speech_states
+                        .insert(id, crate::ui_state::SpeechModelState::Ready);
+                }
+                Ok(SpeechDone::Failed(id, why)) => {
+                    self.state
+                        .speech_states
+                        .insert(id, crate::ui_state::SpeechModelState::Failed(why));
+                }
+                Ok(SpeechDone::Exited(id)) => {
+                    done = true;
+                    self.speech_child = None;
+                    if self.state.speech_working.as_deref() == Some(id.as_str()) {
+                        self.state.speech_working = None;
+                        let st = self.state.speech_states.get(&id).cloned();
+                        if st != Some(crate::ui_state::SpeechModelState::Ready)
+                            && !matches!(st, Some(crate::ui_state::SpeechModelState::Failed(_)))
+                        {
+                            self.state.speech_states.insert(
+                                id.clone(),
+                                crate::ui_state::SpeechModelState::Failed("The download stopped. Try again.".into()),
+                            );
+                        }
+                    }
+                    if self.state.speech_states.get(&id) == Some(&crate::ui_state::SpeechModelState::Ready) {
+                        self.state.settings.speech_model = id.clone();
+                        self.state.settings.stt = id;
+                        self.state.note("speech model ready");
+                        self.save_settings_now();
+                        if self.state.status == ConnectionStatus::Connected && self.consent.is_none() {
+                            self.connect(ctx);
+                        }
+                    }
+                }
+                Ok(SpeechDone::Status(out)) => {
+                    done = true;
+                    if out.is_none() {
+                        self.state.speech_runtime = Some("unavailable".into());
+                        for m in crate::ui_state::SPEECH_MODELS.iter() {
+                            self.state
+                                .speech_states
+                                .insert(m.id.to_string(), crate::ui_state::SpeechModelState::Unavailable);
+                        }
+                    }
+                    if let Some(text) = out {
+                        let mut available = true;
+                        for line in text.lines() {
+                            match line.trim() {
+                                "unavailable" => available = false,
+                                "needs-runtime" => {
+                                    self.state.speech_runtime = Some("needs-runtime".into());
+                                }
+                                other => {
+                                    if let Some((id, state_str)) = other.split_once(' ')
+                                        && crate::ui_state::speech_model_named(id).is_some()
+                                        && self.state.speech_working.as_deref() != Some(id)
+                                        && let Some(parsed) = crate::ui_state::SpeechModelState::parse(state_str)
+                                    {
+                                        self.state.speech_states.insert(id.to_string(), parsed);
+                                    }
+                                }
+                            }
+                        }
+                        if !available {
+                            self.state.speech_runtime = Some("unavailable".into());
+                            for m in crate::ui_state::SPEECH_MODELS.iter() {
+                                self.state
+                                    .speech_states
+                                    .insert(m.id.to_string(), crate::ui_state::SpeechModelState::Unavailable);
+                            }
+                        } else if self.state.speech_runtime.as_deref() == Some("unavailable") {
+                            self.state.speech_runtime = None;
+                        }
+                    }
+                }
+                Ok(SpeechDone::Removed(id, ok, text)) => {
+                    done = true;
+                    if ok {
+                        self.state
+                            .speech_states
+                            .insert(id.clone(), crate::ui_state::SpeechModelState::Missing);
+                        self.state.speech_removal_error = None;
+                        if self.state.settings.speech_model == id {
+                            self.state.settings.speech_model.clear();
+                            if self.state.settings.stt == id {
+                                self.state.settings.stt.clear();
+                            }
+                            self.save_settings_now();
+                        }
+                        self.state.note("speech model removed");
+                    } else {
+                        let why = text
+                            .lines()
+                            .rev()
+                            .find_map(|l| l.strip_prefix("error "))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("The speech model could not be removed.")
+                            .trim()
+                            .to_string();
+                        self.state.speech_removal_error = Some(why.clone());
+                        self.state
+                            .speech_states
+                            .insert(id.clone(), crate::ui_state::SpeechModelState::Failed(why));
+                        self.refresh_speech_status(ctx);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done {
+            self.speech_rx = Some(SpeechRx::One(rx));
+        }
+    }
+
+    /// Running apps for the Private-mode and notes pickers (top-level window
+    /// process names on Windows, X11 window classes on Linux), refreshed at
+    /// most every few seconds.
+    fn refresh_apps(&mut self) {
+        let now = self.started.elapsed().as_secs_f64();
+        if self.last_apps_refresh.is_some_and(|t| now - t < 2.0) {
+            return;
+        }
+        self.last_apps_refresh = Some(now);
+        if let Some(list) = self.hooks.list_apps.as_mut() {
+            self.state.running_apps = list();
+        }
+    }
+
+    fn update_action(&mut self, ctx: &egui::Context) {
+        match self.state.update_phase.clone() {
+            crate::ui_state::UpdatePhase::Idle => self.check_updates(ctx),
+            crate::ui_state::UpdatePhase::Available(offer) => self.download_update(ctx, offer),
+            crate::ui_state::UpdatePhase::Ready(offer) => self.install_update(ctx, offer),
+            _ => {}
+        }
+    }
+
+    /// "Check for updates": ask the brain (`freefall update check --json`).
+    /// Only tells the user; nothing downloads until they click again.
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        if self.update_work.is_some() {
+            return;
+        }
+        let Some(platform) = crate::update::platform_id() else {
+            self.state.update_note = Some("No update builds exist for this system.".into());
+            return;
+        };
+        let Ok(mut cmd) = crate::update::python_command(&[
+            "check",
+            "--json",
+            "--current",
+            env!("CARGO_PKG_VERSION"),
+            "--platform",
+            platform,
+        ]) else {
+            self.state.update_note =
+                Some("The bundled brain was not found next to the app, so updates cannot be checked.".into());
+            return;
+        };
+        let (tx, rx) = channel::<UpdateDone>();
+        self.update_work = Some(rx);
+        self.state.update_phase = crate::ui_state::UpdatePhase::Checking;
+        self.state.update_note = Some("Checking…".into());
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let out = cmd.output().map_err(|e| format!("the update check did not start: {e}"));
+            let answer = match out {
+                Ok(o) => crate::update::parse_answer(&String::from_utf8_lossy(&o.stdout), env!("CARGO_PKG_VERSION")),
+                Err(e) => crate::update::Outcome::Failed(e),
+            };
+            let _ = tx.send(UpdateDone::Checked(answer));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Download the verified installer through the brain into
+    /// `~/.freefall/updates` (progress on the button), then offer to restart.
+    fn download_update(&mut self, ctx: &egui::Context, offer: crate::update::Offer) {
+        if self.update_work.is_some() {
+            return;
+        }
+        let Some(platform) = crate::update::platform_id() else {
+            return;
+        };
+        let dir = crate::update::updates_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(mut cmd) = crate::update::python_command(&[
+            "download",
+            "--json",
+            "--progress",
+            "--current",
+            env!("CARGO_PKG_VERSION"),
+            "--platform",
+            platform,
+            "--to",
+            &dir.display().to_string(),
+        ]) else {
+            self.state.update_note = Some("The bundled brain was not found next to the app.".into());
+            return;
+        };
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        self.state.update_phase = crate::ui_state::UpdatePhase::Downloading(offer.clone(), 0);
+        let (tx, rx) = channel::<UpdateDone>();
+        self.update_work = Some(rx);
+        let ctx2 = ctx.clone();
+        let progress = self.update_progress.clone();
+        *progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let spawn = cmd.spawn();
+            let answer = match spawn {
+                Ok(mut child) => {
+                    // Progress lines arrive on stderr; stdout is one JSON line.
+                    let stderr = child.stderr.take();
+                    let stdout = child.stdout.take();
+                    let progress2 = progress.clone();
+                    let progress_thread = std::thread::spawn(move || {
+                        let mut last = -1i32;
+                        if let Some(err) = stderr {
+                            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                                if let Some((done, total)) = crate::update::progress(&line) {
+                                    let pct = (done * 100 / total.max(1)) as i32;
+                                    if pct != last {
+                                        last = pct;
+                                        *progress2.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, total));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut text = String::new();
+                    if let Some(mut out) = stdout {
+                        use std::io::Read;
+                        let _ = out.read_to_string(&mut text);
+                    }
+                    let _ = child.wait();
+                    let _ = progress_thread.join();
+                    crate::update::parse_answer(&text, env!("CARGO_PKG_VERSION"))
+                }
+                Err(e) => crate::update::Outcome::Failed(format!("the download did not start: {e}")),
+            };
+            let _ = tx.send(UpdateDone::Downloaded(answer));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn install_update(&mut self, ctx: &egui::Context, offer: crate::update::Offer) {
+        let task_running = self.state.current().is_some();
+        if let Err(why) = crate::update::install_gate(task_running) {
+            self.state.update_note = Some(why);
+            return;
+        }
+        self.state.update_phase = crate::ui_state::UpdatePhase::Installing;
+        match crate::update::install_and_restart(&offer) {
+            Ok(()) => {
+                self.quitting = true;
+                if let Some(s) = self.session.take() {
+                    let _ = s.cmd_tx.send(UiCmd::Shutdown);
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.state.update_phase = crate::ui_state::UpdatePhase::Available(offer);
+                self.state.update_note = Some(e);
+            }
+        }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.update_work.take() else { return };
+        match rx.try_recv() {
+            Ok(done) => match done {
+                UpdateDone::Checked(outcome) => {
+                    self.last_update_check = Some(now_unix());
+                    match outcome {
+                        crate::update::Outcome::Available(offer) => {
+                            self.state.update_note = Some(format!(
+                                "Freefall {} is available (you have {}).",
+                                offer.version, offer.current
+                            ));
+                            self.state.update_phase = crate::ui_state::UpdatePhase::Available(offer);
+                        }
+                        crate::update::Outcome::UpToDate(m) => {
+                            self.state.update_note = Some(m);
+                            self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                        }
+                        crate::update::Outcome::NoKey(m) | crate::update::Outcome::NoBuild(m) => {
+                            self.state.update_note = Some(m);
+                            self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                        }
+                        crate::update::Outcome::Failed(e) => {
+                            self.state.note(format!("update check: {e}"));
+                            self.state.update_note = Some(e);
+                            self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                        }
+                        crate::update::Outcome::Downloaded(_) => {
+                            self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                        }
+                    }
+                }
+                UpdateDone::Downloaded(outcome) => match outcome {
+                    crate::update::Outcome::Downloaded(offer) => {
+                        self.state.update_note = Some(format!(
+                            "Freefall {} is downloaded and verified. Restart and install?",
+                            offer.version
+                        ));
+                        self.state.update_phase = crate::ui_state::UpdatePhase::Ready(offer);
+                    }
+                    crate::update::Outcome::Failed(e) => {
+                        self.state.note(format!("update download: {e}"));
+                        self.state.update_note = Some(e);
+                        self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                    }
+                    other => {
+                        let msg = match other {
+                            crate::update::Outcome::UpToDate(m)
+                            | crate::update::Outcome::NoKey(m)
+                            | crate::update::Outcome::NoBuild(m) => m,
+                            _ => crate::update::UNREADABLE.into(),
+                        };
+                        self.state.update_note = Some(msg);
+                        self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                    }
+                },
+            },
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Poll download progress for the button text.
+                if let crate::ui_state::UpdatePhase::Downloading(offer, pct) = self.state.update_phase.clone() {
+                    let next = self
+                        .update_progress
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map(|(done, total)| (done * 100 / total.max(1)) as u8);
+                    if let Some(p) = next.filter(|p| *p != pct) {
+                        self.state.update_phase = crate::ui_state::UpdatePhase::Downloading(offer, p);
+                    }
+                }
+                self.update_work = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if matches!(self.state.update_phase, crate::ui_state::UpdatePhase::Checking) {
+                    self.state.update_phase = crate::ui_state::UpdatePhase::Idle;
+                }
+            }
+        }
+        let _ = ctx;
+    }
+
+    /// "See it work first / Try a dry run": an instant command on the brain
+    /// with the Demo model in dry-run (no key, no action, nothing moves).
+    /// The tray/popover stay as they are; the done event marks it complete.
+    fn start_first_look(&mut self, ctx: &egui::Context) {
+        self.state.first_look_err = None;
+        self.state.first_look_done = None;
+        self.first_look_start = Some(Instant::now());
+        // The first-look request is the Demo model, dry-run, no capture: the
+        // session's consent still comes first when recipients exist (the Demo
+        // model names none, so it starts directly).
+        let prev_provider = self.state.settings.provider.clone();
+        let prev_mode = self.state.settings.mode;
+        let prev_private = self.state.settings.private_mode;
+        let prev_confirm = self.state.settings.confirmations;
+        self.state.settings.provider = "fake:demo".into();
+        self.state.settings.mode = Mode::DryRun;
+        self.state.settings.private_mode = false;
+        self.state.settings.confirmations = true;
+        self.connect_with_first_look(ctx);
+        // Restore the user's choices for the next session right away (the
+        // running session keeps the snapshot the session thread got).
+        self.state.settings.provider = prev_provider;
+        self.state.settings.mode = prev_mode;
+        self.state.settings.private_mode = prev_private;
+        self.state.settings.confirmations = prev_confirm;
+    }
+
+    fn connect_with_first_look(&mut self, ctx: &egui::Context) {
+        self.connect(ctx);
+        self.first_look_session = true;
+    }
+
+    /// After consent: send the instant demo request and report the outcome.
+    fn send_first_look(&mut self, ctx: &egui::Context) {
+        if self.consent.is_some() || self.state.status != ConnectionStatus::Connected {
+            return;
+        }
+        if let Some(session) = &self.session {
+            let _ = session.cmd_tx.send(UiCmd::Text("scroll down".into()));
+            (session.repaint)();
+            self.state.note("first look: scroll down");
+        }
+        self.first_look_sent = true;
+        let _ = ctx;
     }
 
     /// Start push to talk: open the microphone and stream 40 ms chunks to the
@@ -1211,12 +1931,14 @@ impl FreefallApp {
         );
         let history = MenuItem::with_id("history", "History…", true, None);
         let settings = MenuItem::with_id("settings", "Settings…", true, None);
+        let update = MenuItem::with_id("update", self.state.update_phase.menu_title(), true, None);
         let quit = MenuItem::with_id("quit", "Quit Freefall", true, None);
         let sep1 = PredefinedMenuItem::separator();
         let sep2 = PredefinedMenuItem::separator();
         let sep3 = PredefinedMenuItem::separator();
+        let sep4 = PredefinedMenuItem::separator();
         let Ok(menu) = Menu::with_items(&[
-            &status, &sep1, &show, &stop, &pause, &buddy, &sep2, &history, &settings, &sep3, &quit,
+            &status, &sep1, &show, &stop, &pause, &buddy, &sep2, &history, &settings, &sep3, &update, &sep4, &quit,
         ]) else {
             return;
         };
@@ -1232,6 +1954,7 @@ impl FreefallApp {
                 self.tray_status = Some(status);
                 self.tray_pause = Some(pause);
                 self.tray_buddy = Some(buddy);
+                self.tray_update = Some(update);
                 // Poll menu events in update via a channel fed by an event handler.
                 let ctx2 = ctx.clone();
                 let (tx, rx) = channel::<String>();
@@ -1283,6 +2006,10 @@ impl FreefallApp {
                     self.state.settings.show_buddy = on;
                     self.save_settings_now();
                 }
+                "update" => {
+                    show_popover(ctx);
+                    self.update_action(ctx);
+                }
                 "history" => {
                     show_popover(ctx);
                     self.state.history_open = true;
@@ -1326,6 +2053,16 @@ impl FreefallApp {
             && b.is_checked() != self.state.settings.show_buddy
         {
             b.set_checked(self.state.settings.show_buddy);
+        }
+        if let Some(u) = &self.tray_update {
+            let want = self.state.update_phase.menu_title();
+            if u.text() != want {
+                u.set_text(want);
+            }
+            let enabled = self.state.update_phase.enabled();
+            if u.is_enabled() != enabled {
+                u.set_enabled(enabled);
+            }
         }
     }
 
@@ -1442,9 +2179,33 @@ impl App for FreefallApp {
         self.poll_tray(ctx);
         self.poll_hotkey(ctx);
         self.drain_messages(ctx);
-        self.poll_updates();
+        self.poll_updates(ctx);
+        self.poll_key_check(ctx);
+        self.poll_speech(ctx);
+        if let Some(rx) = self.notes_cli_rx.take() {
+            match rx.try_recv() {
+                Ok(enabled) => self.state.notes_enabled = enabled,
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.notes_cli_rx = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.reconnect_after_first_look && self.consent.is_none() {
+            self.reconnect_after_first_look = false;
+            self.state.note("first look finished; reconnecting with your model");
+            self.connect(ctx);
+        }
+        // Refresh voices, speech model status and running apps for Settings
+        // when it opens (cheap; the models status is cached while installing).
+        if self.state.settings_open && self.state.voices.is_empty() {
+            self.state.voices = crate::speech::Speech::voices();
+            self.refresh_speech_status(ctx);
+        }
+        if self.state.settings_open && self.state.notes_enabled.is_none() {
+            self.notes_cli_check(ctx);
+        }
+        self.refresh_apps();
         // Check for updates once a day when the user opted in (never downloads).
-        if self.state.settings.update_daily && self.update_rx.is_none() {
+        if self.state.settings.update_daily && self.update_work.is_none() {
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
@@ -1455,7 +2216,10 @@ impl App for FreefallApp {
                 .unwrap_or(true);
             // The first check waits until the session has been up a moment,
             // so it never races the start.
-            if due && self.started.elapsed().as_secs_f64() > 8.0 {
+            if due
+                && self.started.elapsed().as_secs_f64() > 8.0
+                && matches!(self.state.update_phase, crate::ui_state::UpdatePhase::Idle)
+            {
                 self.check_updates(ctx);
             }
         }
@@ -1798,98 +2562,58 @@ fn register_shortcuts(
     ids
 }
 
-/// Run `freefall update check --json` with the Python the UI starts the brain
-/// with (no download) and turn the one JSON line into a plain sentence.
-fn update_check_note(open: &OpenHook, brain_url: &str) -> Result<String, String> {
-    let _ = (open, brain_url);
-    let current = env!("CARGO_PKG_VERSION");
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("windows-x64"),
-        ("linux", "x86_64") => Some("linux-x86_64"),
-        ("macos", "aarch64") => Some("macos-arm64"),
-        _ => None,
-    };
-    let Some(platform) = platform else {
-        return Ok("No update builds exist for this system.".into());
-    };
-    let exe = std::env::current_exe().unwrap_or_default();
-    let python = bundled_update_python(&exe)
-        .ok_or_else(|| "The bundled brain was not found next to the app, so updates cannot be checked.".to_string())?;
-    let mut cmd = std::process::Command::new(python);
-    cmd.args([
-        "-I",
-        "-B",
-        "-m",
-        "freefall.cli",
-        "update",
-        "check",
-        "--json",
-        "--current",
-        current,
-        "--platform",
-        platform,
-    ]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("the update check did not start: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with('{'))
-        .ok_or_else(|| "Freefall could not read the update check's answer. Try again later.".to_string())?;
-    let v: serde_json::Value = serde_json::from_str(line)
-        .map_err(|_| "Freefall could not read the update check's answer. Try again later.".to_string())?;
-    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
-    let msg = |key: &str| v.get(key).and_then(|s| s.as_str()).unwrap_or("").to_string();
-    Ok(match status {
-        "up_to_date" => msg("message").trim().to_string(),
-        "available" => {
-            let version = msg("version");
-            let tag = msg("tag");
-            let notes = msg("notes_url");
-            let mut s = format!("Freefall {version} is available (you have {current}).");
-            if !notes.is_empty() {
-                s.push_str(&format!(" Notes: {notes}"));
-            } else if !tag.is_empty() {
-                s.push_str(&format!(" Release {tag}."));
-            }
-            s
-        }
-        "no_key" => msg("message").trim().to_string(),
-        "no_build" => msg("message").trim().to_string(),
-        "error" => format!("Update check failed: {}", msg("error")),
-        _ => "Freefall could not read the update check's answer. Try again later.".into(),
-    })
+/// The spoken-replies settings from `Settings` and the saved keys (the
+/// macOS app's `SpeechSettings`).
+fn speech_settings_of(s: &crate::ui_state::Settings, _keys: &crate::keys::KeyStore) -> crate::speech::SpeechSettings {
+    crate::speech::SpeechSettings {
+        enabled: s.spoken_replies,
+        engine: if s.voice_engine_speech == "openai" {
+            crate::speech::SpeechEngine::OpenAi
+        } else {
+            crate::speech::SpeechEngine::System
+        },
+        voice: (!s.voice_name.trim().is_empty()).then(|| s.voice_name.trim().to_string()),
+        rate: s.voice_rate.clamp(0.0, 1.0),
+    }
 }
 
-/// The Python used for `freefall.cli update`: the bundled brain first (the
-/// same location the platform starter uses), then a project venv for a
-/// development build.
-fn bundled_update_python(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Some(dir) = exe.parent() {
-        let candidates = if cfg!(windows) {
-            vec![dir.join("..").join("brain").join("python").join("python.exe")]
-        } else {
-            vec![
-                dir.join("..").join("..").join("python").join("bin").join("python3"),
-                dir.join("..").join("brain").join("bin").join("python3"),
-                dir.join("..").join("brain").join("python").join("bin").join("python3"),
-            ]
-        };
-        if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
-            return Some(p);
-        }
+/// The OpenAI key the cloud voice uses: the saved OpenAI key, or one in the
+/// environment (never logged).
+fn speech_key_of(s: &crate::ui_state::Settings, keys: &crate::keys::KeyStore) -> Option<String> {
+    if s.voice_engine_speech != "openai" {
+        return None;
     }
-    // A development run from the repository: the venv next to pyproject.toml.
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        let venv = dir.join(".venv").join("bin").join("python");
-        if venv.is_file() {
-            return Some(venv);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
+    keys.get("openai")
+        .map(str::to_string)
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|k| !k.is_empty()))
+}
+
+/// Update worker results: a check's answer or a download's answer (the
+/// progress goes through `update_progress`).
+#[derive(Debug, Clone)]
+enum UpdateDone {
+    Checked(crate::update::Outcome),
+    Downloaded(crate::update::Outcome),
+}
+
+/// Local speech model worker results.
+#[derive(Debug, Clone)]
+enum SpeechDone {
+    Progress(String, f64),
+    Ready(String),
+    Failed(String, String),
+    Exited(String),
+    Status(Option<String>),
+    Removed(String, bool, String),
+}
+
+enum SpeechRx {
+    One(std::sync::mpsc::Receiver<SpeechDone>),
+}
+
+fn now_unix() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }

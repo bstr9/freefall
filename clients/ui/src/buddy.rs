@@ -363,6 +363,9 @@ impl Ink {
 /// The companion's model, ported from `BuddyModel` in the macOS app.
 pub struct BuddyModel {
     pub state: BuddyState,
+    /// Flight speed 0..1 (0 careful / 0.5 normal / 1 fast): the same factor
+    /// as the macOS app's `Theme.Buddy.Speed` (slow 0.65, normal 1, fast 1.6).
+    pub speed: f64,
     pub label_text: String,
     pub tip: Pt,
     pub tilt: f64,
@@ -397,9 +400,26 @@ impl Default for BuddyModel {
 }
 
 impl BuddyModel {
+    /// Change the companion's flight speed (0..1, 0.5 normal): slower when
+    /// careful, faster when the user picks Fast.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(0.0, 1.0);
+    }
+
+    /// The flight-duration factor for the current speed: 0.65 (careful),
+    /// 1.0 (normal), 1.6 (fast), interpolated linearly between the settings.
+    pub fn speed_factor(&self) -> f64 {
+        if self.speed <= 0.5 {
+            0.65 + (self.speed / 0.5) * (1.0 - 0.65)
+        } else {
+            1.0 + ((self.speed - 0.5) / 0.5) * (1.6 - 1.0)
+        }
+    }
+
     pub fn new() -> Self {
         BuddyModel {
             state: BuddyState::Idle,
+            speed: 0.5,
             label_text: String::new(),
             tip: Pt::new(consts::REST_OFFSET.0, consts::REST_OFFSET.1),
             tilt: 0.0,
@@ -554,7 +574,9 @@ impl BuddyModel {
         self.trail.clear();
         self.tilt = 0.0;
         self.scale = 1.0;
-        self.flight = Some(Flight::plan(self.tip, home, now));
+        let mut flight = Flight::plan(self.tip, home, now);
+        flight.duration /= self.speed_factor().max(0.01);
+        self.flight = Some(flight);
         self.flight_ripples = false;
     }
 
@@ -562,7 +584,9 @@ impl BuddyModel {
         self.hold_until = None;
         self.previewing = false;
         self.flight_ripples = true;
-        self.flight = Some(Flight::plan(self.tip, target, now));
+        let mut flight = Flight::plan(self.tip, target, now);
+        flight.duration /= self.speed_factor().max(0.01);
+        self.flight = Some(flight);
     }
 
     /// Ink pacing: fly to the first point, then move along them over

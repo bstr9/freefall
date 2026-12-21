@@ -277,6 +277,22 @@ impl X11 {
         Ok((p.root_x, p.root_y))
     }
 
+    /// The WM_CLASS (instance or class name) of one client window, when set.
+    pub fn window_class(&self, w: Window) -> Option<String> {
+        let class = self
+            .conn
+            .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .unwrap_or_default();
+        class
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .find(|s| !s.trim().is_empty())
+    }
+
     /// Candidates for `--private`: every process that owns a window, by
     /// /proc name, executable and WM_CLASS.
     pub fn candidates(&self, probe: &dyn ProcessProbe) -> Vec<Candidate> {
@@ -770,17 +786,41 @@ pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
             loop {
                 let Ok(event) = x.conn.wait_for_event() else { return };
                 let t = start.elapsed().as_secs_f64();
+                // Raw motion carries the pointer position in its valuators
+                // (XInput2: valuator 0 = x, 1 = y on root coordinates).
                 let raw = match event {
                     Event::XinputRawKeyPress(r) | Event::XinputRawKeyRelease(r) => {
-                        Some((r.event_type, r.detail, r.sourceid))
+                        Some((r.event_type, r.detail, r.sourceid, None))
                     }
-                    Event::XinputRawButtonPress(r) | Event::XinputRawButtonRelease(r) | Event::XinputRawMotion(r) => {
-                        Some((r.event_type, r.detail, r.sourceid))
+                    Event::XinputRawButtonPress(r) | Event::XinputRawButtonRelease(r) => {
+                        Some((r.event_type, r.detail, r.sourceid, None))
+                    }
+                    Event::XinputRawMotion(r) => {
+                        let mut pt: [Option<f64>; 2] = [None, None];
+                        let mut vi = 0usize; // index into axisvalues (set bits only)
+                        for (bit, mask) in r.valuator_mask.iter().enumerate() {
+                            for b in 0..32 {
+                                if mask & (1u32 << b) == 0 {
+                                    continue;
+                                }
+                                if let Some(v) = r.axisvalues.get(vi) {
+                                    let n = bit * 32 + b;
+                                    if n == 0 {
+                                        pt[0] = Some(v.integral as f64 + v.frac as f64 / 4_294_967_296.0);
+                                    } else if n == 1 {
+                                        pt[1] = Some(v.integral as f64 + v.frac as f64 / 4_294_967_296.0);
+                                    }
+                                }
+                                vi += 1;
+                            }
+                        }
+                        let pt = pt[0].zip(pt[1]);
+                        Some((r.event_type, r.detail, r.sourceid, pt))
                     }
                     _ => None,
                 };
-                if let Some((kind, detail, source)) = raw
-                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, &xtest, t)
+                if let Some((kind, detail, source, pt)) = raw
+                    && let Some(u) = monitor::from_raw_at(kind, detail, source, &escape, &xtest, t, pt)
                     && tx.send(monitor::Signal::User(u)).is_err()
                 {
                     return; // the session ended

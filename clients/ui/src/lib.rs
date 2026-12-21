@@ -9,14 +9,21 @@
 pub mod buddy;
 pub mod draw_layer;
 pub mod exclude;
+pub mod fallback;
+pub mod gpt_plan;
+pub mod http;
+pub mod keys;
 pub mod mic;
+pub mod notes_cli;
 pub mod overlay;
+pub mod picks;
 pub mod popover;
 pub mod report;
 pub mod session_thread;
 pub mod speech;
 pub mod theme;
 pub mod ui_state;
+pub mod update;
 // (app module added below)
 pub mod app;
 pub mod autostart;
