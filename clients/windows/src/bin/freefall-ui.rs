@@ -36,10 +36,19 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    // Automated verification modes (parsed before the shared CLI parser,
+    // which does not know them): `--self-test DIR` (the deterministic
+    // self-test) and `--test-driver PORT` (the loopback control channel).
+    freefall_ui::selftest::register_platform(running_apps, windows_pointer, system_dpi);
+    if let Some(code) = freefall_ui::selftest_cli::maybe_run(&raw) {
+        std::process::exit(code);
+    }
     // `--hidden` (started at login): only the companion and tray start; the
     // shared CLI parser does not know it, so it is taken out before parsing.
     let hidden = raw.iter().any(|f| f == "--hidden");
-    let cli: Vec<String> = raw.iter().filter(|f| *f != "--hidden").cloned().collect();
+    let driver = freefall_ui::selftest_cli::driver_args(&raw);
+    let cli: Vec<String> = raw.iter().filter(|f| *f != "--hidden").cloned().collect::<Vec<_>>();
+    let cli = freefall_ui::selftest_cli::strip_driver_flags(&cli);
     let a = match parse(&cli) {
         Ok(a) => a,
         Err(e) => {
@@ -47,7 +56,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    std::process::exit(run_ui(a, raw, hidden));
+    std::process::exit(run_ui(a, raw, hidden, driver));
 }
 
 /// The brain this UI started and the Settings it was started with. A change
@@ -107,7 +116,7 @@ fn ensure_brain(
     Ok((ensured.url, ensured.owner_token))
 }
 
-fn run_ui(a: Args, raw: Vec<String>, hidden: bool) -> i32 {
+fn run_ui(a: Args, raw: Vec<String>, hidden: bool, driver: freefall_ui::selftest_cli::DriverArgs) -> i32 {
     #[cfg(windows)]
     let exe = Arc::new(std::env::current_exe().unwrap_or_default());
     #[cfg(windows)]
@@ -140,6 +149,8 @@ fn run_ui(a: Args, raw: Vec<String>, hidden: bool) -> i32 {
         target_app: a.private.clone().unwrap_or_default(),
         brain_url: initial_url,
         hidden,
+        driver_port: driver.port,
+        driver_dir: driver.dir,
     };
     match freefall_ui::app::run_with_settings(hooks, initial) {
         Ok(()) => 0,
@@ -238,4 +249,18 @@ fn running_apps() -> Vec<String> {
 #[cfg(not(windows))]
 fn running_apps() -> Vec<String> {
     Vec::new()
+}
+
+/// The system DPI for the self-test (96 = 100% scaling).
+#[cfg(windows)]
+fn system_dpi() -> Option<u32> {
+    // SAFETY: a plain read of the system DPI; the process is per-monitor DPI
+    // aware (win::init set it before the UI starts).
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    (dpi > 0).then_some(dpi)
+}
+
+#[cfg(not(windows))]
+fn system_dpi() -> Option<u32> {
+    None
 }

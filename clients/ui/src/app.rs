@@ -56,6 +56,11 @@ pub struct InitialSettings {
     /// Started at login (`--hidden`): the companion and tray start, the
     /// popover stays hidden until asked for.
     pub hidden: bool,
+    /// `--test-driver PORT`: a loopback control channel for automated tests
+    /// (0 picks a free port). None: off.
+    pub driver_port: Option<u16>,
+    /// Where the test driver writes its trace and screenshots.
+    pub driver_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for InitialSettings {
@@ -68,6 +73,8 @@ impl Default for InitialSettings {
             target_app: String::new(),
             brain_url: freefall_client_core::protocol::DEFAULT_BRAIN_URL.to_string(),
             hidden: false,
+            driver_port: None,
+            driver_dir: None,
         }
     }
 }
@@ -238,6 +245,12 @@ pub struct FreefallApp {
     speech_child: Option<std::process::Child>,
     /// The last apps list refresh (Unix seconds).
     last_apps_refresh: Option<f64>,
+    /// The loopback test driver (`--test-driver PORT`), when enabled.
+    driver: Option<crate::driver::Driver>,
+    /// Pending screenshot: (name, reply sender, when requested).
+    shot_reply: Option<(String, Sender<serde_json::Value>, Instant)>,
+    /// A driver `quit` asked this frame's close: exit normally once closed.
+    driver_quit: bool,
     /// The notes config check (`notes --json list`): the brain's `enabled`.
     notes_cli_rx: Option<std::sync::mpsc::Receiver<Option<bool>>>,
     /// A first-look dry run is running: when it started and whether the
@@ -334,6 +347,17 @@ impl FreefallApp {
             state.onboarding_open = true;
         }
         let keys = state.keys.clone();
+        let mut driver = None;
+        if let Some(port) = initial.driver_port {
+            let dir = initial
+                .driver_dir
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join(format!("freefall-driver-{}", std::process::id())));
+            match crate::driver::Driver::start(port, dir, &mut |line| eprintln!("{line}")) {
+                Ok((d, _bound)) => driver = Some(d),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
         let initial_speech = speech_settings_of(&state.settings, &keys);
         let initial_voice_key = speech_key_of(&state.settings, &keys);
         let player = std::sync::Arc::new(crate::speech::PcmPlayer::new());
@@ -385,6 +409,9 @@ impl FreefallApp {
             speech_rx: None,
             speech_child: None,
             last_apps_refresh: None,
+            driver,
+            shot_reply: None,
+            driver_quit: false,
             notes_cli_rx: None,
             first_look_start: None,
             first_look_session: false,
@@ -794,6 +821,435 @@ impl FreefallApp {
             let _ = s.cmd_tx.send(cmd);
             (s.repaint)();
         }
+    }
+
+    /// The test driver (`--test-driver PORT`): answer commands from the HTTP
+    /// side on the UI thread, check the pending `wait`, and finish any
+    /// screenshot that arrived.
+    fn poll_driver(&mut self, ctx: &egui::Context) {
+        // A screenshot reply from egui arrives as an input event. One frame
+        // after the request the command was sent, so the event shows up the
+        // next time this runs.
+        if let Some((name, reply, requested)) = self.shot_reply.take() {
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = shot {
+                let [w, h] = img.size;
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for px in &img.pixels {
+                    let [r, g, b, a] = px.to_array();
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+                let png = crate::driver::png_rgba(w, h, &rgba);
+                let path = self
+                    .driver
+                    .as_ref()
+                    .map(|d| d.dir.join(format!("{name}.png")))
+                    .unwrap_or_else(|| std::env::temp_dir().join(format!("{name}.png")));
+                let written = std::fs::write(&path, &png).is_ok();
+                let value = serde_json::json!({
+                    "ok": written,
+                    "path": path.display().to_string(),
+                    "width": w,
+                    "height": h,
+                    "bytes": png.len(),
+                });
+                if let Some(d) = self.driver.as_mut() {
+                    d.log(serde_json::json!({"cmd": "screenshot", "name": name, "written": written}));
+                }
+                let _ = reply.send(value);
+            } else if requested.elapsed() < std::time::Duration::from_secs(10) {
+                self.shot_reply = Some((name, reply, requested));
+            } else {
+                let _ = reply.send(serde_json::json!({"ok": false, "error": "no screenshot arrived"}));
+            }
+        }
+        let Some(mut driver) = self.driver.take() else { return };
+        let state = self.driver_state();
+        if let Some((reply, value)) = driver.poll_wait(&state) {
+            let _ = reply.send(value);
+        }
+        while let Some(pending) = driver.poll() {
+            let body = pending.body.clone();
+            let cmd = body["cmd"].as_str().unwrap_or("").to_string();
+            driver.log(serde_json::json!({"in": body}));
+            let value = match cmd.as_str() {
+                "state" => {
+                    let mut s = state.clone();
+                    s["ok"] = serde_json::json!(true);
+                    s
+                }
+                "wait" => {
+                    driver.set_wait(
+                        body["for"].clone(),
+                        body["timeout_ms"].as_u64().unwrap_or(10_000),
+                        pending.reply,
+                    );
+                    self.driver = Some(driver);
+                    return;
+                }
+                "screenshot" => {
+                    let name = body["name"].as_str().unwrap_or("screenshot").to_string();
+                    ctx.send_viewport_cmd_to(
+                        ViewportId::ROOT,
+                        ViewportCommand::Screenshot(egui::UserData::new(name.clone())),
+                    );
+                    self.shot_reply = Some((name, pending.reply, std::time::Instant::now()));
+                    self.driver = Some(driver);
+                    return;
+                }
+                "trace" => serde_json::json!({"ok": true, "trace": driver.trace()}),
+                "quit" => {
+                    self.driver_quit = true;
+                    self.quitting = true;
+                    let _ = pending.reply.send(serde_json::json!({"ok": true, "quitting": true}));
+                    self.driver = Some(driver);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                "action" => self.driver_action(ctx, &body),
+                other => serde_json::json!({"ok": false, "error": format!("unknown cmd {other}")}),
+            };
+            let _ = pending.reply.send(value);
+        }
+        self.driver = Some(driver);
+    }
+
+    /// The JSON snapshot `GET /state` and `wait` see. No secrets (the API
+    /// key value is never included; only whether one is set).
+    fn driver_state(&self) -> serde_json::Value {
+        use serde_json::json;
+        let st = &self.state;
+        let tasks: Vec<serde_json::Value> = st
+            .tasks
+            .iter()
+            .take(20)
+            .map(|t| {
+                json!({
+                    "run": t.run, "task_id": t.task_id, "title": t.title, "state": t.state,
+                    "mode": t.mode, "seconds": t.duration(st.now()),
+                    "steps": t.steps.iter().map(|s| json!({
+                        "id": s.id, "line": s.line, "text": s.text, "status": format!("{:?}", s.status).to_lowercase(),
+                        "ok": s.ok, "total_ms": s.total_ms(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let routine_names = st.routine_names();
+        let mut m = serde_json::Map::new();
+        let mut put = |k: &str, v: serde_json::Value| {
+            m.insert(k.to_string(), v);
+        };
+        put("connected", json!(st.status == ConnectionStatus::Connected));
+        put(
+            "status",
+            json!(match st.status {
+                ConnectionStatus::Off => "off",
+                ConnectionStatus::Connecting => "connecting",
+                ConnectionStatus::Connected => "connected",
+                ConnectionStatus::Unreachable => "unreachable",
+            }),
+        );
+        put("status_note", json!(st.status_note));
+        put("session", json!(st.session));
+        put("brain", json!(st.brain));
+        put("label", json!(format!("{:?}", st.label)));
+        put("answer", json!(st.answer.as_ref().map(|a| a.text.clone())));
+        put(
+            "answer_kind",
+            json!(st.answer.as_ref().map(|a| match a.kind {
+                crate::ui_state::AnswerKind::Say => "say",
+                crate::ui_state::AnswerKind::Problem => "problem",
+            })),
+        );
+        put("tasks", json!(tasks));
+        put(
+            "recent",
+            json!(
+                st.recent(8)
+                    .iter()
+                    .map(|r| json!({"title": r.title, "landed": r.landed, "run": r.run}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        put("current_task", json!(st.current().map(|t| t.title.clone())));
+        put("listening", json!(st.listening));
+        put("mic_level", json!(st.mic_level));
+        put("live", json!(st.live));
+        put("live_detail", json!(st.live_detail));
+        put("live_who", json!(st.live_who));
+        put("live_transcript", json!(st.live_transcript));
+        put(
+            "memory_count",
+            json!(st.memory.contents.tasks.len() + st.memory.contents.preferences.len()),
+        );
+        put(
+            "routine_candidate",
+            json!(st.routine_candidate.as_ref().map(|(t, _)| t.clone())),
+        );
+        put("routine_names", json!(routine_names));
+        put("notes", json!(st.notes_list));
+        put("notes_enabled", json!(st.notes_enabled));
+        put("notes_error", json!(st.notes_error));
+        put("pending_remove_note", json!(st.pending_remove_note));
+        put("running_apps", json!(st.running_apps));
+        put(
+            "key_source",
+            json!(match st.key_source() {
+                crate::ui_state::KeySource::None => "none",
+                crate::ui_state::KeySource::Typed => "typed",
+                crate::ui_state::KeySource::Saved => "saved",
+                crate::ui_state::KeySource::Env(_) => "env",
+            }),
+        );
+        put("key_missing", json!(st.key_missing()));
+        put("key_check", json!(st.key_check));
+        put("key_checking", json!(st.key_checking));
+        put("saved_keys", json!(st.keys.keys.keys().cloned().collect::<Vec<_>>()));
+        put("voices", json!(st.voices.len()));
+        put(
+            "speech_states",
+            json!(
+                st.speech_states
+                    .iter()
+                    .map(|(k, v)| (k.clone(), format!("{v:?}")))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            ),
+        );
+        put("speech_working", json!(st.speech_working));
+        put("speech_runtime", json!(st.speech_runtime));
+        put("speech_removal_error", json!(st.speech_removal_error));
+        put("update_phase", json!(st.update_phase.menu_title()));
+        put(
+            "update_phase_kind",
+            json!(match st.update_phase {
+                crate::ui_state::UpdatePhase::Idle => "idle",
+                crate::ui_state::UpdatePhase::Checking => "checking",
+                crate::ui_state::UpdatePhase::Available(_) => "available",
+                crate::ui_state::UpdatePhase::Downloading(..) => "downloading",
+                crate::ui_state::UpdatePhase::Ready(_) => "ready",
+                crate::ui_state::UpdatePhase::Installing => "installing",
+            }),
+        );
+        put("update_note", json!(st.update_note));
+        put("onboarding_open", json!(st.onboarding_open));
+        put("onboarding_step", json!(st.onboarding_step));
+        put("first_look_done", json!(st.first_look_done));
+        put("first_look_err", json!(st.first_look_err));
+        put("settings_open", json!(st.settings_open));
+        put("history_open", json!(st.history_open));
+        put("consent", json!(self.consent.as_ref().map(|c| c.recipients.clone())));
+        put("overlay_count", json!(self.overlays.len()));
+        put("overlays_excluded", json!(self.overlays_excluded));
+        put("drawings", json!(self.drawings.items.len()));
+        put(
+            "confirm",
+            json!(
+                self.model
+                    .confirm
+                    .as_ref()
+                    .map(|c| json!({"id": c.id, "summary": c.summary}))
+            ),
+        );
+        let s = &st.settings;
+        put(
+            "settings",
+            json!({
+                "mode": s.mode.as_str(),
+                "effective_mode": s.effective_mode().as_str(),
+                "provider": s.provider,
+                "stt": s.stt,
+                "stt_language": s.stt_language,
+                "decider": s.decider,
+                "live_provider": s.live_provider,
+                "spoken_replies": s.spoken_replies,
+                "voice_engine_speech": s.voice_engine_speech,
+                "voice_name": s.voice_name,
+                "voice_rate": s.voice_rate,
+                "speech_model": s.speech_model,
+                "confirmations": s.confirmations,
+                "confirm_countdown": s.confirm_countdown,
+                "pointer_tolerance": s.pointer_tolerance.as_str(),
+                "companion_speed": s.companion_speed,
+                "show_buddy": s.show_buddy,
+                "follow_pointer": s.follow_pointer,
+                "drawings_paused": s.drawings_paused,
+                "drawings_visible": s.drawings_visible,
+                "hide_own_overlay": s.hide_own_overlay,
+                "memory_enabled": s.memory_enabled,
+                "app_notes": s.app_notes,
+                "private_mode": s.private_mode,
+                "target_app": s.target_app,
+                "drive_consent": s.drive_consent,
+                "launch_at_login": s.launch_at_login,
+                "open_shortcut": s.open_shortcut,
+                "talk_shortcut": s.talk_shortcut,
+                "stop_shortcut": s.stop_shortcut,
+                "microphone": s.microphone,
+                "update_daily": s.update_daily,
+                "brain_url": s.brain_url,
+                "onboarded": s.onboarded,
+            }),
+        );
+        put(
+            "log_tail",
+            json!(st.log.iter().rev().take(30).cloned().collect::<Vec<_>>()),
+        );
+        serde_json::Value::Object(m)
+    }
+
+    /// One `action` command from the test driver: the same code paths the
+    /// widgets use (through `handle_popover_actions` or the matching method).
+    fn driver_action(&mut self, ctx: &egui::Context, body: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let name = body["action"].as_str().unwrap_or("");
+        let mut acts = PopoverActions::default();
+        match name {
+            "ask" => acts.ask = body["text"].as_str().map(str::to_string),
+            "run_routine" => acts.run_routine = body["name"].as_str().map(str::to_string),
+            "stop" => acts.stop = true,
+            "confirm" => {
+                let approved = body["approved"].as_bool().unwrap_or(true);
+                self.send(UiCmd::Confirm { approved });
+                self.state.note(format!("driver: confirm {approved}"));
+            }
+            "mode" => {
+                if let Some(m) = body["mode"].as_str().and_then(Mode::parse) {
+                    self.state.settings.mode = m;
+                    acts.mode_changed = Some(m);
+                }
+            }
+            "provider" => {
+                acts.pick_provider = body["provider"].as_str().map(str::to_string);
+            }
+            "key_save" => {
+                let vendor = body["vendor"].as_str().unwrap_or("openai").to_string();
+                let key = body["key"].as_str().unwrap_or("").to_string();
+                acts.key_save = Some((vendor, key));
+            }
+            "key_check" => {
+                let vendor = body["vendor"].as_str().unwrap_or("openai").to_string();
+                let key = body["key"].as_str().unwrap_or("").to_string();
+                acts.key_check = Some((vendor, key));
+            }
+            "key_remove" => acts.key_remove = body["vendor"].as_str().map(str::to_string),
+            "add_note" => {
+                if let (Some(app), Some(note)) = (body["app"].as_str(), body["note"].as_str()) {
+                    acts.add_note = Some((app.to_string(), note.to_string()));
+                }
+            }
+            "remove_note" => acts.remove_note = body["app"].as_str().map(str::to_string),
+            "ask_remove_note" => acts.ask_remove_note = body["app"].as_str().map(str::to_string),
+            "confirm_remove_note" => acts.confirm_remove_note = true,
+            "cancel_remove_note" => acts.cancel_remove_note = true,
+            "save_routine" => acts.save_routine = body["name"].as_str().map(str::to_string),
+            "remove_routine" => acts.remove_routine = body["name"].as_str().map(str::to_string),
+            "dismiss_routine" => acts.dismiss_routine = true,
+            "test_voice" => acts.test_voice = true,
+            "speech_install" => acts.speech_install = body["id"].as_str().map(str::to_string),
+            "speech_remove" => acts.speech_remove = body["id"].as_str().map(str::to_string),
+            "speech_cancel" => acts.speech_cancel = true,
+            "speech_refresh" => acts.speech_refresh = true,
+            "update_action" => acts.update_action = true,
+            "install_update" => {
+                if let crate::ui_state::UpdatePhase::Ready(offer) = self.state.update_phase.clone() {
+                    self.install_update(ctx, offer);
+                }
+            }
+            "talk_start" => self.start_talk(ctx),
+            "talk_stop" => self.stop_talk(),
+            "live_start" => self.start_live(ctx),
+            "live_stop" => self.stop_live(),
+            "dismiss_answer" => acts.dismiss_answer = true,
+            "insert_answer" => acts.insert_answer = true,
+            "replay" => acts.replay_task = body["run"].as_str().map(str::to_string),
+            "clear_memory" => acts.clear_memory = true,
+            "open_settings" => acts.open_settings = true,
+            "close_settings" => acts.close_settings = true,
+            "open_history" => acts.open_history = true,
+            "close_history" => acts.close_history = true,
+            "open_onboarding" => acts.run_onboarding = true,
+            "close_onboarding" => acts.close_onboarding = true,
+            "onboarding_next" => acts.onboarding_next = true,
+            "onboarding_back" => acts.onboarding_back = true,
+            "first_look" => acts.first_look = true,
+            "refresh_apps" => acts.refresh_apps = true,
+            "reconnect" => acts.reconnect = true,
+            "copy_report" => {
+                let report = self.build_report();
+                ctx.copy_text(report.clone());
+                return json!({"ok": true, "report_chars": report.len(), "has_key_value": report.contains(&self.state.api_key.value) && !self.state.api_key.value.is_empty()});
+            }
+            "report" => {
+                return json!({"ok": true, "report": self.build_report()});
+            }
+            "launch_at_login" => {
+                let on = body["on"].as_bool().unwrap_or(false);
+                self.state.settings.launch_at_login = on;
+                acts.launch_at_login_changed = true;
+            }
+            "shortcuts" => {
+                if let Some(v) = body["open"].as_str() {
+                    self.state.settings.open_shortcut = v.to_string();
+                }
+                if let Some(v) = body["talk"].as_str() {
+                    self.state.settings.talk_shortcut = v.to_string();
+                }
+                if let Some(v) = body["stop"].as_str() {
+                    self.state.settings.stop_shortcut = v.to_string();
+                }
+                acts.shortcuts_changed = true;
+            }
+            "pointer_tolerance" => {
+                if let Some(t) = body["tolerance"]
+                    .as_str()
+                    .and_then(freefall_client_core::safety::PointerTolerance::parse)
+                {
+                    self.state.settings.pointer_tolerance = t;
+                    acts.pointer_tolerance_changed = true;
+                }
+            }
+            "set_settings" => {
+                let patch = &body["settings"];
+                if let Some(s) = patch.as_object() {
+                    let mut st = self.state.settings.clone();
+                    let mut v = serde_json::to_value(&st).unwrap_or(json!({}));
+                    for (k, val) in s {
+                        v[k] = val.clone();
+                    }
+                    if let Ok(new) = serde_json::from_value::<crate::ui_state::Settings>(v) {
+                        let key_changed = st.provider != new.provider
+                            || st.live_provider != new.live_provider
+                            || st.stt != new.stt
+                            || st.stt_language != new.stt_language
+                            || st.decider != new.decider
+                            || st.brain_url != new.brain_url
+                            || st.voice_engine_speech != new.voice_engine_speech
+                            || st.voice_name != new.voice_name
+                            || (st.voice_rate - new.voice_rate).abs() > f64::EPSILON
+                            || st.speech_model != new.speech_model;
+                        st = new;
+                        self.state.settings = st;
+                        acts.settings_changed = true;
+                        if key_changed {
+                            // A model/voice change applies on a fresh session.
+                            acts.settings_changed = true;
+                            self.state.settings = self.state.settings.clone();
+                            if self.state.status == ConnectionStatus::Connected {
+                                self.connect(ctx);
+                            }
+                        }
+                    }
+                }
+            }
+            other => return json!({"ok": false, "error": format!("unknown action {other}")}),
+        }
+        self.handle_popover_actions(ctx, acts);
+        json!({"ok": true, "action": name, "state": self.driver_state()})
     }
 
     fn handle_popover_actions(&mut self, ctx: &egui::Context, actions: PopoverActions) {
@@ -2179,6 +2635,7 @@ impl App for FreefallApp {
         self.poll_tray(ctx);
         self.poll_hotkey(ctx);
         self.drain_messages(ctx);
+        self.poll_driver(ctx);
         self.poll_updates(ctx);
         self.poll_key_check(ctx);
         self.poll_speech(ctx);

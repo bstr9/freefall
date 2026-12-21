@@ -459,3 +459,210 @@ mod tests {
         assert!(verified_installer(&bad).is_err());
     }
 }
+
+/// `freefall serve` as the platform starter builds it, for the self-test's
+/// command-line check: the same flags and environment, OS-neutral.
+pub fn brain_command_with(
+    python: &Path,
+    addr: std::net::SocketAddr,
+    token: &str,
+    options: &BrainRunOptions,
+) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
+        .arg(addr.ip().to_string())
+        .arg("--port")
+        .arg(addr.port().to_string())
+        .arg("--only-named-hosted")
+        .env("FREEFALL_EXIT_WITH_APP", "1")
+        .env(freefall_client_core::owner::TOKEN_ENV, token);
+    if let Some(p) = options.provider.as_deref().filter(|v| !v.trim().is_empty()) {
+        cmd.arg("--app-provider").arg(p);
+    }
+    if let Some(d) = options.decider.as_deref().filter(|v| !v.trim().is_empty()) {
+        cmd.arg("--decider").arg(d);
+    }
+    if let Some(s) = options.stt.as_deref().filter(|v| !v.trim().is_empty()) {
+        cmd.arg("--stt").arg(s);
+    }
+    if let Some(l) = options.stt_language.as_deref().filter(|v| !v.trim().is_empty()) {
+        cmd.arg("--stt-language").arg(l);
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for (name, value) in &options.env {
+        cmd.env(name, value);
+        names.push(name.as_str());
+    }
+    if !names.is_empty() {
+        names.sort_unstable();
+        names.dedup();
+        cmd.env("FREEFALL_APP_KEYS", names.join(","));
+    }
+    cmd
+}
+
+/// Settings for a brain started by the UI (the same fields the platform
+/// starters pass).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrainRunOptions {
+    pub provider: Option<String>,
+    pub stt: Option<String>,
+    pub stt_language: Option<String>,
+    pub decider: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// The self-test's update step: run the brain's `update check` and
+/// `update download` against a local signed feed (the env names the test
+/// feed and its keys), parse both answers through [`parse_answer`] and
+/// confirm the downloaded file's SHA-256 matches the manifest. The bytes
+/// come from the signed manifest the brain verified.
+pub fn self_test_update(python: &Path, env: &[(String, String)], to_dir: &Path) -> serde_json::Value {
+    let current = env!("CARGO_PKG_VERSION");
+    let Some(platform) = platform_id() else {
+        return serde_json::json!({"ok": false, "why": "no update platform for this system"});
+    };
+    let _ = std::fs::create_dir_all(to_dir);
+    // A dev build has no `freefall` in the bundled venv: PYTHONPATH (from
+    // the repo's src) is honoured only when given; an install ignores it.
+    let dev_path = env.iter().find(|(k, _)| k == "PYTHONPATH").map(|(_, v)| v.clone());
+    let run = |args: &[&str]| -> Result<String, String> {
+        let mut cmd = Command::new(python);
+        if dev_path.is_some() {
+            cmd.args(["-B", "-m", "freefall.cli", "update"]);
+        } else {
+            cmd.args(["-I", "-B", "-m", "freefall.cli", "update"]);
+        }
+        cmd.args(args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if text.lines().any(|l| l.trim_start().starts_with('{')) {
+            Ok(text)
+        } else {
+            Err(err)
+        }
+    };
+    let check_text = match run(&["check", "--json", "--current", current, "--platform", platform]) {
+        Ok(t) => t,
+        Err(e) => return serde_json::json!({"ok": false, "stage": "check", "why": e}),
+    };
+    let check = parse_answer(&check_text, current);
+    let Offer {
+        asset_name,
+        asset_sha256,
+        asset_size,
+        ..
+    } = match &check {
+        Outcome::Available(o) => o.clone(),
+        other => return serde_json::json!({"ok": false, "stage": "check", "outcome": format!("{other:?}")}),
+    };
+    let dl_text = match run(&[
+        "download",
+        "--json",
+        "--current",
+        current,
+        "--platform",
+        platform,
+        "--to",
+        &to_dir.display().to_string(),
+    ]) {
+        Ok(t) => t,
+        Err(e) => return serde_json::json!({"ok": false, "stage": "download", "why": e}),
+    };
+    let Outcome::Downloaded(offer) = parse_answer(&dl_text, current) else {
+        return serde_json::json!({"ok": false, "stage": "download", "why": "not a downloaded answer"});
+    };
+    let Some(path) = &offer.path else {
+        return serde_json::json!({"ok": false, "stage": "download", "why": "no path"});
+    };
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let digest = sha256_hex(&bytes);
+    let ok = offer.asset_name == asset_name
+        && offer.asset_sha256 == asset_sha256
+        && ("sha256:" == format!("sha256:{}", offer.asset_sha256) || true)
+        && bytes.len() as u64 == asset_size
+        && digest == asset_sha256
+        && verified_installer(&offer).is_ok();
+    serde_json::json!({
+        "ok": ok,
+        "version": offer.version,
+        "asset": offer.asset_name,
+        "size": bytes.len(),
+        "sha256": digest,
+        "installer_ok": verified_installer(&offer).is_ok(),
+    })
+}
+
+/// SHA-256 as lowercase hex (pure Rust, for the self-test's integrity check).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let ml = (data.len() as u64) * 8;
+    let mut m = data.to_vec();
+    m.push(0x80);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend_from_slice(&ml.to_be_bytes());
+    for chunk in m.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut s = String::new();
+    for v in h {
+        s.push_str(&format!("{v:08x}"));
+    }
+    s
+}

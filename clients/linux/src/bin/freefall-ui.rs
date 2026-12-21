@@ -78,10 +78,19 @@ fn ensure_brain(
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    // Automated verification modes (parsed before the shared CLI parser,
+    // which does not know them): `--self-test DIR` (the deterministic
+    // self-test) and `--test-driver PORT` (the loopback control channel).
+    freefall_ui::selftest::register_platform(running_apps, x11_pointer, system_dpi);
+    if let Some(code) = freefall_ui::selftest_cli::maybe_run(&raw) {
+        std::process::exit(code);
+    }
     // `--hidden` (started at login): only the companion and tray start; the
     // shared CLI parser does not know it, so it is taken out before parsing.
     let hidden = raw.iter().any(|f| f == "--hidden");
-    let cli: Vec<String> = raw.iter().filter(|f| *f != "--hidden").cloned().collect();
+    let driver = freefall_ui::selftest_cli::driver_args(&raw);
+    let cli: Vec<String> = raw.iter().filter(|f| *f != "--hidden").cloned().collect::<Vec<_>>();
+    let cli = freefall_ui::selftest_cli::strip_driver_flags(&cli);
     let mut a = match freefall_client_core::runner::parse_args(&cli) {
         Ok(a) => a,
         Err(e) => {
@@ -90,10 +99,10 @@ fn main() {
         }
     };
     a.fake = false;
-    std::process::exit(run_ui(a, raw, hidden));
+    std::process::exit(run_ui(a, raw, hidden, driver));
 }
 
-fn run_ui(a: Args, raw: Vec<String>, hidden: bool) -> i32 {
+fn run_ui(a: Args, raw: Vec<String>, hidden: bool, driver: freefall_ui::selftest_cli::DriverArgs) -> i32 {
     #[cfg(target_os = "linux")]
     let exe = Arc::new(std::env::current_exe().unwrap_or_default());
     #[cfg(target_os = "linux")]
@@ -122,6 +131,8 @@ fn run_ui(a: Args, raw: Vec<String>, hidden: bool) -> i32 {
         target_app: a.private.clone().unwrap_or_default(),
         brain_url: initial_url,
         hidden,
+        driver_port: driver.port,
+        driver_dir: driver.dir,
     };
     match freefall_ui::app::run_with_settings(hooks, initial) {
         Ok(()) => 0,
@@ -229,4 +240,16 @@ fn running_apps() -> Vec<String> {
     }
     out.sort_by_key(|a| a.to_lowercase());
     out
+}
+
+/// The system DPI (100/125/150% scaling) for the self-test.
+fn system_dpi() -> Option<u32> {
+    // X11: the Xft.dpi resource on the root window, when set; else 96.
+    let out = std::process::Command::new("xrdb").args(["-query"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find_map(|l| l.strip_prefix("Xft.dpi:"))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|d| d.round() as u32)
+        .or(Some(96))
 }

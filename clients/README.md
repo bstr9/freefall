@@ -211,6 +211,13 @@ cargo test --manifest-path clients/Cargo.toml -p freefall-ui
 cargo check --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows-ui --target x86_64-pc-windows-msvc
 ```
 
+Testing hooks: `freefall-*-ui --self-test DIR` runs a deterministic self-test
+with a throwaway HOME and a scripted brain and writes `DIR/result.json`;
+`--test-driver PORT` opens a loopback JSON control channel (state, actions,
+wait, screenshots) for an automated agent; `--live-ui DIR` opens the real
+windows, screenshots them through egui and writes `DIR/live-ui.json`. See
+`clients/ui/TESTING.md` for every check and command.
+
 On Linux the UI needs an OpenGL-capable display (X11 or Wayland with
 XWayland for the transparent overlay; pure Wayland has no click-through
 overlay, so the companion then stays in its own window). The UI relies on a

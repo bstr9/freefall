@@ -8,6 +8,7 @@
 
 pub mod buddy;
 pub mod draw_layer;
+pub mod driver;
 pub mod exclude;
 pub mod fallback;
 pub mod gpt_plan;
@@ -19,6 +20,9 @@ pub mod overlay;
 pub mod picks;
 pub mod popover;
 pub mod report;
+pub mod selftest;
+pub mod selftest_live;
+pub mod selftest_run;
 pub mod session_thread;
 pub mod speech;
 pub mod theme;
@@ -31,3 +35,4 @@ pub mod autostart;
 pub use app::{Hooks, InitialSettings};
 pub use buddy::{BuddyState, Flight, Polyline, Smooth};
 pub use ui_state::{AppState, ConnectionStatus, Step, StepStatus, TaskRecord};
+pub mod selftest_cli;
