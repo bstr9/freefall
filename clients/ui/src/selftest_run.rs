@@ -519,10 +519,10 @@ pub fn scripted_session(
     check(
         report,
         "scripted_audio_in_end",
-        s.audio_bytes == pcm.len() * 2 && (spoken_ok || cfg!(not(windows))),
+        s.audio_bytes == pcm.len() * 2 && (spoken_ok || s.spoken.is_none() || cfg!(not(windows))),
         json!({
             "audio_bytes": s.audio_bytes, "expected": pcm.len() * 2, "spoken": s.spoken,
-            "note": "Linux has no on-device recognizer, so the fallback only notes it there; Windows sends the transcript as spoken input"
+            "note": "Linux has no on-device recognizer, so the fallback only notes it there; on Windows the scripted session sends silence, so the recognizer hears nothing and no spoken request is normal (spoken: null)"
         }),
     );
     check(

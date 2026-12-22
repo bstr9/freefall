@@ -2265,6 +2265,9 @@ pub struct DrawClick {
 /// Demo), voice, permissions, and a practice dry-run. It never sends a frame;
 /// the consent screen of each session still asks before the first one, and
 /// the first-look dry run uses the Demo model in dry-run (no key, no act).
+/// Pages in the first-run onboarding window.
+pub const ONBOARDING_STEPS: usize = 5;
+
 pub fn draw_onboarding(ctx: &egui::Context, state: &mut AppState, actions: &mut PopoverActions) {
     use crate::ui_state::KeySource;
     let dark = ctx.style().visuals.dark_mode;
@@ -2275,7 +2278,7 @@ pub fn draw_onboarding(ctx: &egui::Context, state: &mut AppState, actions: &mut 
     let ink2 = palette::INK2.get(dark);
     let ink3 = palette::INK3.get(dark);
     let mut open = true;
-    const STEPS: usize = 5;
+    const STEPS: usize = ONBOARDING_STEPS;
     egui::Window::new("Welcome to Freefall")
         .collapsible(false)
         .resizable(false)

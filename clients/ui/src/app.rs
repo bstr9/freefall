@@ -1468,6 +1468,19 @@ impl FreefallApp {
         if actions.cancel_remove_note {
             self.state.pending_remove_note = None;
         }
+        if actions.close_onboarding {
+            self.state.onboarding_open = false;
+            self.state.settings.onboarded = true;
+            self.state.onboarding_step = 0;
+            self.save_settings_now();
+        }
+        if actions.onboarding_next {
+            let steps = crate::popover::ONBOARDING_STEPS;
+            self.state.onboarding_step = (self.state.onboarding_step + 1).min(steps.saturating_sub(1));
+        }
+        if actions.onboarding_back {
+            self.state.onboarding_step = self.state.onboarding_step.saturating_sub(1);
+        }
         if actions.pointer_tolerance_changed {
             self.send(UiCmd::SetPointerTolerance(self.state.settings.pointer_tolerance));
         }

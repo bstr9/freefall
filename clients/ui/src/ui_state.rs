@@ -559,7 +559,7 @@ impl Settings {
     pub fn effective_mode(&self) -> Mode {
         match self.mode {
             Mode::Drive if !self.drive_consent => Mode::Background,
-            Mode::Background if !(self.private_mode && !self.target_app.trim().is_empty()) => Mode::DryRun,
+            Mode::Background if !self.private_mode || self.target_app.trim().is_empty() => Mode::DryRun,
             other => other,
         }
     }

@@ -403,7 +403,7 @@ pub fn run(out_dir: &Path, opts: &Options, on_progress: &mut dyn FnMut(&str)) ->
         check(
             &mut report,
             "speech_voices",
-            true,
+            !voices.is_empty() || cfg!(not(windows)),
             json!({"count": voices.len(), "first": voices.iter().take(5).collect::<Vec<_>>()}),
         );
         // A test reply is started and stopped without needing audio hardware.

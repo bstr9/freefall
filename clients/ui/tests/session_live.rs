@@ -571,7 +571,7 @@ fn memory_context_goes_to_the_brain_only_after_consent_and_live_voice_frames_rea
         .unwrap();
     let mut saw_live = false;
     let mut saw_voice = Vec::new();
-    while Instant::now() < deadline && !(saw_live && !saw_voice.is_empty()) {
+    while Instant::now() < deadline && (!saw_live || saw_voice.is_empty()) {
         match ui_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(UiMsg::Event(freefall_client_core::protocol::BrainEvent::LiveState(l))) if l.on => saw_live = true,
             Ok(UiMsg::Voice(frames)) => saw_voice.extend(frames),

@@ -30,7 +30,9 @@ pub fn is_on() -> bool {
                 "Freefall",
             ])
             .output();
-        out.map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&exe.display().to_string()))
+        // The console's code page is the OEM one (GBK on a Chinese Windows),
+        // so a path with non-ASCII characters only matches when decoded that way.
+        out.map(|o| o.status.success() && decode_oem(&o.stdout).contains(&exe.display().to_string()))
             .unwrap_or(false)
     }
     #[cfg(target_os = "linux")]
@@ -125,6 +127,25 @@ pub fn set(on: bool) -> Result<String, String> {
     {
         let _ = on;
         Err("opening at login is not supported on this system".into())
+    }
+}
+
+#[cfg(windows)]
+fn decode_oem(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    // SAFETY: a plain buffer conversion with a length the API returns.
+    unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let n = MultiByteToWideChar(CP_OEMCP, flags, bytes, None);
+        if n <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; n as usize];
+        let got = MultiByteToWideChar(CP_OEMCP, flags, bytes, Some(&mut wide));
+        if got <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&wide[..got as usize])
     }
 }
 

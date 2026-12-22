@@ -166,14 +166,9 @@ mod win {
                 let _ = ready.send(Err(format!("microphone: COM failed ({hr:?})")));
                 return;
             }
-            let result = run_inner(stop, &on_chunk, &device);
-            match result {
-                Ok(()) => {
-                    let _ = ready.send(Ok(()));
-                }
-                Err(e) => {
-                    let _ = ready.send(Err(e));
-                }
+            if let Err(e) = run_inner(stop, &on_chunk, &device, &ready) {
+                // Ignored when `run_inner` already reported Ok (later failure).
+                let _ = ready.send(Err(e));
             }
             if initialized {
                 CoUninitialize();
@@ -181,7 +176,12 @@ mod win {
         }
     }
 
-    unsafe fn run_inner(stop: &AtomicBool, on_chunk: &dyn Fn(Vec<u8>), wanted: &str) -> Result<(), String> {
+    unsafe fn run_inner(
+        stop: &AtomicBool,
+        on_chunk: &dyn Fn(Vec<u8>),
+        wanted: &str,
+        ready: &std::sync::mpsc::Sender<Result<(), String>>,
+    ) -> Result<(), String> {
         // SAFETY: all calls follow the WASAPI shared-mode capture sequence;
         // every returned pointer is checked and freed.
         unsafe {
@@ -241,6 +241,10 @@ mod win {
             init.map_err(|e| format!("microphone: cannot open the device ({e})"))?;
             let capture: IAudioCaptureClient = client.GetService().map_err(|e| format!("microphone: {e}"))?;
             client.Start().map_err(|e| format!("microphone: {e}"))?;
+            // The stream is open: release `start()` now, not when the capture
+            // loop later stops. (Sending after the loop made start() always
+            // time out.)
+            let _ = ready.send(Ok(()));
 
             let mut converter = Capture::new(rate, channels);
             let mut failure: Option<String> = None;

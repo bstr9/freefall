@@ -225,12 +225,16 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // A development run from the repository: the venv next to pyproject.toml.
+    // A development run from the repository: the venv next to pyproject.toml
+    // (Windows keeps its interpreters in Scripts\, virtualenv in bin\).
     let mut dir = std::env::current_dir().ok()?;
     loop {
-        let venv = dir.join(".venv").join("bin").join("python");
-        if venv.is_file() {
-            return Some(venv);
+        let venv = dir.join(".venv");
+        for rel in ["Scripts/python.exe", "bin/python"] {
+            let python = venv.join(rel);
+            if python.is_file() {
+                return Some(python);
+            }
         }
         if !dir.pop() {
             return None;
@@ -361,6 +365,14 @@ fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
+    fn absolute_path(file: &str) -> String {
+        if cfg!(windows) {
+            format!("C:\\tmp\\updates\\{file}")
+        } else {
+            format!("/tmp/updates/{file}")
+        }
+    }
+
     fn answer(status: &str, version: &str) -> String {
         serde_json::json!({
             "status": status,
@@ -372,7 +384,7 @@ mod tests {
             "releases_url": "https://github.com/x/y/releases",
             "platform": "linux-x86_64",
             "asset": {"name": "Freefall-linux-x86_64.AppImage", "size": 100, "sha256": "a".repeat(64)},
-            "path": "/tmp/updates/Freefall-linux-x86_64.AppImage"
+            "path": absolute_path("Freefall-linux-x86_64.AppImage")
         })
         .to_string()
     }
@@ -403,7 +415,7 @@ mod tests {
         };
         assert_eq!(
             d.path,
-            Some(PathBuf::from("/tmp/updates/Freefall-linux-x86_64.AppImage"))
+            Some(PathBuf::from(absolute_path("Freefall-linux-x86_64.AppImage")))
         );
         // An offer that is not newer than the running version is refused.
         assert!(matches!(
@@ -583,7 +595,6 @@ pub fn self_test_update(python: &Path, env: &[(String, String)], to_dir: &Path) 
     let digest = sha256_hex(&bytes);
     let ok = offer.asset_name == asset_name
         && offer.asset_sha256 == asset_sha256
-        && ("sha256:" == format!("sha256:{}", offer.asset_sha256) || true)
         && bytes.len() as u64 == asset_size
         && digest == asset_sha256
         && verified_installer(&offer).is_ok();

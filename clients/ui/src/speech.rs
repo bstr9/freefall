@@ -289,7 +289,8 @@ mod win {
     /// Installed SAPI voices: (id, "Name (Language)").
     pub fn voices() -> Vec<(String, String)> {
         use windows::Win32::Media::Speech::{
-            IEnumSpObjectTokens, ISpObjectToken, ISpObjectTokenCategory, SPCAT_VOICES, SpObjectTokenCategory,
+            IEnumSpObjectTokens, ISpDataKey, ISpObjectToken, ISpObjectTokenCategory, SPCAT_VOICES,
+            SpObjectTokenCategory,
         };
         use windows::Win32::System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -306,31 +307,45 @@ mod win {
                 && let Ok(enum_) = cat.EnumTokens(PCWSTR::null(), PCWSTR::null())
             {
                 let _ = std::mem::size_of::<IEnumSpObjectTokens>();
+                let take = |pw: windows::core::PWSTR| -> String {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+                    s
+                };
+                // On this system the token's own "Name" and "Language" values
+                // are empty: SAPI stores them under the token's Attributes
+                // subkey. Try both.
+                let value = |token: &ISpObjectToken, key: &str| -> String {
+                    let w = wide(key);
+                    let direct = token
+                        .GetStringValue(PCWSTR(w.as_ptr()))
+                        .ok()
+                        .map(take)
+                        .unwrap_or_default();
+                    if !direct.is_empty() {
+                        return direct;
+                    }
+                    let attrs = wide("Attributes");
+                    let Ok(sub): Result<ISpDataKey, _> = token.OpenKey(PCWSTR(attrs.as_ptr())) else {
+                        return String::new();
+                    };
+                    sub.GetStringValue(PCWSTR(w.as_ptr()))
+                        .ok()
+                        .map(take)
+                        .unwrap_or_default()
+                };
                 let mut n = 0u32;
                 let _ = enum_.GetCount(&mut n);
                 for i in 0..n {
                     let Ok(token) = enum_.Item(i) else { continue };
-                    let take = |pw: windows::core::PWSTR| -> String {
-                        let s = pw.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
-                        s
-                    };
                     let id = token.GetId().ok().map(take).unwrap_or_default();
-                    let name = token
-                        .GetStringValue(PCWSTR(wide("Name").as_ptr()))
-                        .ok()
-                        .map(take)
-                        .unwrap_or_default();
-                    let lang = token
-                        .GetStringValue(PCWSTR(wide("Language").as_ptr()))
-                        .ok()
-                        .map(take)
-                        .unwrap_or_default();
+                    let name = value(&token, "Name");
+                    let lang = value(&token, "Language");
                     if !id.is_empty() && !name.is_empty() {
                         let label = if lang.is_empty() {
                             name
                         } else {
-                            format!("{name} ({lang})")
+                            format!("{name} ({})", language_name(&lang))
                         };
                         out.push((id, label));
                     }
@@ -342,6 +357,28 @@ mod win {
             let _ = std::mem::size_of::<ISpObjectToken>();
             out
         }
+    }
+
+    /// SAPI's Language attribute is a hex LCID ("409" = en-US, "804" =
+    /// zh-CN). Show the culture name when known, else the raw value.
+    fn language_name(raw: &str) -> String {
+        let lcid = u32::from_str_radix(raw.trim(), 16).unwrap_or(0);
+        let name = match lcid {
+            0x0409 => "en-US",
+            0x0809 => "en-GB",
+            0x0407 => "de-DE",
+            0x040c => "fr-FR",
+            0x040a => "es-ES",
+            0x0410 => "it-IT",
+            0x0411 => "ja-JP",
+            0x0412 => "ko-KR",
+            0x0804 => "zh-CN",
+            0x0404 => "zh-TW",
+            0x0419 => "ru-RU",
+            0x0416 => "pt-BR",
+            _ => return raw.trim().to_string(),
+        };
+        name.to_string()
     }
 
     fn speech_thread(rx: std::sync::mpsc::Receiver<SpeechCmd>, cloud: Arc<Mutex<Cloud>>) {
