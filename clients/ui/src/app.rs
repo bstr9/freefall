@@ -91,7 +91,12 @@ pub fn run_with_settings(hooks: Hooks, initial: InitialSettings) -> Result<(), S
             .with_max_inner_size([POPOVER_WIDTH, 1100.0])
             .with_resizable(true)
             .with_decorations(false)
-            .with_transparent(false)
+            // Ask for an alpha-capable GL config: the transparent overlay
+            // viewports reuse the root viewport's config on some backends.
+            // Where the driver has no alpha (virtual displays, some Intel
+            // drivers), `probe_overlay_transparency` falls back to the Windows
+            // layered-window colour key instead.
+            .with_transparent(true)
             .with_visible(true),
         centered: false,
         persist_window: false,
@@ -279,6 +284,59 @@ pub struct FreefallApp {
     memory_want: String,
     /// The last overlay-exclusion state applied to this process's windows.
     overlays_excluded: Option<bool>,
+    /// How the transparent overlay is made see-through on this machine,
+    /// decided once at startup by probing the GL context (see
+    /// `probe_overlay_transparency`).
+    overlay_transparency: OverlayTransparency,
+}
+
+/// How the overlay viewports' background becomes see-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayTransparency {
+    /// The GL config has an alpha channel: clear/bg alpha 0 shows the desktop.
+    Alpha,
+    /// Windows without GL alpha (virtual displays, some Intel drivers): a
+    /// layered window colour key (WS_EX_LAYERED + LWA_COLORKEY) makes the
+    /// painted key colour see-through.
+    ColorKey,
+    /// Neither is available: the overlay is not created at all (a full-screen
+    /// non-transparent overlay would cover the whole display in black).
+    Disabled,
+}
+
+/// Probe whether the GL context has an alpha channel and pick the overlay
+/// transparency mode. Also prints the probe result so a log says which path
+/// this machine took.
+fn probe_overlay_transparency(gl: Option<&eframe::glow::Context>) -> OverlayTransparency {
+    use eframe::glow::HasContext;
+    // SAFETY: plain GL state queries on the context eframe has just created
+    // and made current on this thread before calling the app creator.
+    let (alpha, renderer) = match gl {
+        Some(gl) => unsafe {
+            gl.bind_framebuffer(eframe::glow::FRAMEBUFFER, None);
+            (
+                gl.get_parameter_i32(eframe::glow::ALPHA_BITS),
+                gl.get_parameter_string(eframe::glow::RENDERER),
+            )
+        },
+        None => (0, "no glow context".to_string()),
+    };
+    let mode = if alpha >= 8 {
+        OverlayTransparency::Alpha
+    } else if cfg!(windows) {
+        OverlayTransparency::ColorKey
+    } else {
+        OverlayTransparency::Disabled
+    };
+    eprintln!(
+        "overlay transparency: GL renderer {renderer:?}, GL_ALPHA_BITS={alpha} -> {}",
+        match mode {
+            OverlayTransparency::Alpha => "alpha blending",
+            OverlayTransparency::ColorKey => "Windows layered-window colour key",
+            OverlayTransparency::Disabled => "overlay disabled (no alpha and no colour key)",
+        }
+    );
+    mode
 }
 
 struct HooksState {
@@ -362,6 +420,21 @@ impl FreefallApp {
         let initial_voice_key = speech_key_of(&state.settings, &keys);
         let player = std::sync::Arc::new(crate::speech::PcmPlayer::new());
         let speech = crate::speech::Speech::with(initial_speech, initial_voice_key, player.clone());
+        let overlay_transparency = probe_overlay_transparency(cc.gl.as_deref());
+        state.note(format!(
+            "overlay transparency: {}",
+            match overlay_transparency {
+                OverlayTransparency::Alpha => "alpha blending (GL has an alpha channel)",
+                OverlayTransparency::ColorKey => "Windows layered-window colour key (GL has no alpha channel)",
+                OverlayTransparency::Disabled => "disabled: no GL alpha and no colour key",
+            }
+        ));
+        if overlay_transparency == OverlayTransparency::Disabled {
+            eprintln!(
+                "the GL context has no alpha channel and this system has no colour-key fallback: \
+                 the companion overlay is disabled (the popover still works)"
+            );
+        }
 
         FreefallApp {
             state,
@@ -427,6 +500,7 @@ impl FreefallApp {
             memory_sent: String::new(),
             memory_want: String::new(),
             overlays_excluded: None,
+            overlay_transparency,
         }
     }
 
@@ -625,6 +699,10 @@ impl FreefallApp {
     }
 
     fn set_overlays(&mut self, displays: &[freefall_client_core::protocol::DisplayInfo]) {
+        if self.overlay_transparency == OverlayTransparency::Disabled {
+            self.overlays.clear();
+            return;
+        }
         self.overlays = displays
             .iter()
             .map(|d| OverlayView {
@@ -1045,6 +1123,14 @@ impl FreefallApp {
         put("consent", json!(self.consent.as_ref().map(|c| c.recipients.clone())));
         put("overlay_count", json!(self.overlays.len()));
         put("overlays_excluded", json!(self.overlays_excluded));
+        put(
+            "overlay_transparency",
+            json!(match self.overlay_transparency {
+                OverlayTransparency::Alpha => "alpha",
+                OverlayTransparency::ColorKey => "color-key",
+                OverlayTransparency::Disabled => "disabled",
+            }),
+        );
         put("drawings", json!(self.drawings.items.len()));
         put(
             "confirm",
@@ -2781,6 +2867,13 @@ impl App for FreefallApp {
             self.overlays_excluded = Some(exclude);
             crate::exclude::set_overlays_excluded(exclude);
         }
+        // Windows colour-key fallback: re-apply the layered style and key every
+        // frame while overlays exist (winit rewrites the extended style when a
+        // viewport's passthrough flag changes, and the window is created after
+        // the first `set_overlays` call).
+        if !self.overlays.is_empty() && self.overlay_transparency == OverlayTransparency::ColorKey {
+            crate::exclude::ensure_overlay_chroma_key();
+        }
         if self.state.live && self.model.state == crate::buddy::BuddyState::Idle {
             self.model.set_state(crate::buddy::BuddyState::Listening, None, now);
         }
@@ -2867,7 +2960,10 @@ impl App for FreefallApp {
                 .with_position([x, y])
                 .with_inner_size([w, h])
                 .with_decorations(false)
-                .with_transparent(true)
+                // Only ask for a transparent (alpha) window when the GL config
+                // really has an alpha channel; otherwise the window would get
+                // an opaque framebuffer and paint black over the display.
+                .with_transparent(self.overlay_transparency == OverlayTransparency::Alpha)
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_active(false)
@@ -2879,13 +2975,31 @@ impl App for FreefallApp {
             let model_ref = &mut self.model;
             let drawings_ref = &self.drawings;
             let hover_ref = self.hover_drawing.as_deref();
+            // Alpha mode: the GL framebuffer has an alpha channel, so alpha 0
+            // shows the desktop. Windows colour-key mode (no GL alpha): the
+            // background is painted in the exact key colour the layered window
+            // makes see-through.
+            let bg = match self.overlay_transparency {
+                OverlayTransparency::ColorKey => Color32::from_rgb(
+                    crate::exclude::OVERLAY_KEY_RGB.0,
+                    crate::exclude::OVERLAY_KEY_RGB.1,
+                    crate::exclude::OVERLAY_KEY_RGB.2,
+                ),
+                _ => Color32::TRANSPARENT,
+            };
             ctx.show_viewport_immediate(ov.viewport_id, builder, |ctx, _class| {
+                // Before the first paint of the overlay window (created by
+                // eframe just before this closure): make the key colour see-
+                // through, so not even one frame is opaque black.
+                if self.overlay_transparency == OverlayTransparency::ColorKey {
+                    crate::exclude::ensure_overlay_chroma_key();
+                }
                 let layer = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Background,
                     egui::Id::new("freefall_overlay_bg"),
                 ));
                 let view = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h));
-                layer.rect_filled(view, 0, Color32::TRANSPARENT);
+                layer.rect_filled(view, 0, bg);
                 acts = draw_overlay(
                     ctx,
                     model_ref,

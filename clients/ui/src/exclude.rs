@@ -26,6 +26,27 @@ pub fn set_overlays_excluded(exclude: bool) {
     }
 }
 
+/// The transparent colour of the overlay on Windows. The GL config on some
+/// machines (virtual displays, some Intel drivers) has no alpha channel, so a
+/// transparent GL framebuffer comes out opaque black. A colour-keyed layered
+/// window (WS_EX_LAYERED + LWA_COLORKEY) makes this exact RGB transparent
+/// instead, independent of GL alpha.
+#[cfg(windows)]
+pub const OVERLAY_KEY_RGB: (u8, u8, u8) = (1, 2, 3);
+
+/// Apply the layered window style and colour key to this process's
+/// "Freefall Overlay N" windows. Idempotent; call it every frame because
+/// winit rewrites the extended style when a viewport's passthrough flag
+/// changes.
+#[cfg(windows)]
+pub fn ensure_overlay_chroma_key() {
+    win::ensure_chroma_key(OVERLAY_KEY_RGB.0, OVERLAY_KEY_RGB.1, OVERLAY_KEY_RGB.2);
+}
+
+/// No-op on other systems (their transparent windows use the GL alpha).
+#[cfg(not(windows))]
+pub fn ensure_overlay_chroma_key() {}
+
 /// The self-test's capture-affinity check: a hidden own window titled
 /// "Freefall Overlay 99" is created, marked excluded, its affinity read back,
 /// unmarked and destroyed. Returns `{"ok": bool, "excluded": value, "restored": value}`.
@@ -102,6 +123,49 @@ mod win {
                 changed: 0,
             };
             let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
+        }
+    }
+
+    /// Give every own "Freefall Overlay N" window WS_EX_LAYERED and the
+    /// colour key `rgb`, so the key colour shows the desktop through.
+    pub fn ensure_chroma_key(r: u8, g: u8, b: u8) {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_COLORKEY, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED,
+        };
+        unsafe extern "system" fn apply(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: lparam points to the (pid, key) tuple passed below.
+            let (pid, key) = unsafe { *(lparam.0 as *const (u32, u32)) };
+            let mut wpid = 0u32;
+            // SAFETY: plain queries on a window handle the system gave us.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+            }
+            if wpid != pid {
+                return BOOL(1);
+            }
+            let mut title = [0u16; 64];
+            // SAFETY: title is a writable buffer of 64 u16.
+            let n = unsafe { GetWindowTextW(hwnd, &mut title) };
+            let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
+            if !title.starts_with("Freefall Overlay ") {
+                return BOOL(1);
+            }
+            // SAFETY: style and layered attributes on one of our own windows.
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if ex & WS_EX_LAYERED.0 as isize == 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                }
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(key), 0, LWA_COLORKEY);
+            }
+            BOOL(1)
+        }
+        let key = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+        let context: (u32, u32) = (unsafe { GetCurrentProcessId() }, key);
+        // SAFETY: `context` outlives the EnumWindows call.
+        unsafe {
+            let _ = EnumWindows(Some(apply), LPARAM(&context as *const (u32, u32) as isize));
         }
     }
 
