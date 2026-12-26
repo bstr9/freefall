@@ -1332,7 +1332,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut AppState, actions: &mut Po
                 });
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut s.stt)
-                        .hint_text("off | whisper-local | parakeet:v3 | openai:gpt-4o-mini-transcribe")
+                        .hint_text("off | whisper-local | parakeet:v3 | volcengine | openai:gpt-4o-mini-transcribe")
                         .desired_width(f32::INFINITY),
                 );
                 if resp.changed() {

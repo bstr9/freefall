@@ -8,6 +8,10 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
+  volcengine[:<resource>] Volcengine (ByteDance Doubao) SAUC bigmodel streaming ASR over
+                          WebSocket; <resource> defaults to volc.seedasr.sauc.duration.
+                          Auth: VOLCENGINE_API_KEY (new console X-Api-Key), or
+                          VOLCENGINE_APP_ID + VOLCENGINE_ACCESS_TOKEN (old console).
   parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
                           a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
@@ -19,18 +23,24 @@ means the service detects it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
+import json
 import math
 import re
+import ssl
+import struct
 import time
+import uuid
 import wave
-from typing import Protocol
+from typing import Any, Protocol
 
+import certifi
 import httpx
 
-from ..config import Config, split_spec
+from ..config import Config, split_spec, ws_proxy
 from ..providers._http import _safe_error_text, client
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
@@ -380,6 +390,320 @@ class DeepSeekTranscription:
         return (resp.json().get("text") or "").strip()
 
 
+class VolcengineCredentials:
+    """How a Volcengine (Doubao) speech call authenticates: a single API Key
+    from the new console, or an App ID + Access Token pair from the old one."""
+
+    def __init__(self, api_key: str = "", app_id: str = "", access_token: str = ""):
+        self.api_key = api_key.strip()
+        self.app_id = app_id.strip()
+        self.access_token = access_token.strip()
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.api_key) or bool(self.app_id and self.access_token)
+
+    @property
+    def mode(self) -> str:
+        return "api_key" if self.api_key else "app_id_token"
+
+    def headers(self) -> dict[str, str]:
+        if self.api_key:
+            return {"X-Api-Key": self.api_key}
+        return {"X-Api-App-Key": self.app_id, "X-Api-Access-Key": self.access_token}
+
+    def secrets(self) -> tuple[str, ...]:
+        """Values that must never appear in an error message or log."""
+        return tuple(v for v in (self.api_key, self.app_id, self.access_token) if len(v) >= 8)
+
+
+def volcengine_credentials(config: Config) -> VolcengineCredentials:
+    """VOLCENGINE_API_KEY (new console) wins; else VOLCENGINE_APP_ID +
+    VOLCENGINE_ACCESS_TOKEN (old console). All three follow `[keys]` /
+    `--key-env` through config.api_key."""
+    return VolcengineCredentials(
+        api_key=config.api_key("volcengine") or "",
+        app_id=config.api_key("volcengine_app_id") or "",
+        access_token=config.api_key("volcengine_access_token") or "",
+    )
+
+
+DEFAULT_VOLCENGINE_BASE_URL = "https://openspeech.bytedance.com"
+DEFAULT_VOLCENGINE_RESOURCE = "volc.seedasr.sauc.duration"
+_VOLCENGINE_ASR_PATH = "/api/v3/sauc/bigmodel_nostream"
+# Freefall's stt_language is an ISO 639-1 code; Volcengine wants a locale tag.
+_VOLCENGINE_LANGUAGES = {
+    "zh": "zh-CN",
+    "en": "en-US",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "de": "de-DE",
+    "fr": "fr-FR",
+    "es": "es-MX",
+    "pt": "pt-BR",
+    "ru": "ru-RU",
+    "it": "it-IT",
+    "ar": "ar-SA",
+    "tr": "tr-TR",
+    "vi": "vi-VN",
+    "nl": "nl-NL",
+    "pl": "pl-PL",
+    "uk": "uk-UA",
+    "id": "id-ID",
+    "th": "th-TH",
+    "ms": "ms-MY",
+    "bn": "bn-BD",
+    "el": "el-GR",
+    "ro": "ro-RO",
+    "ne": "ne-NP",
+    "fil": "fil-PH",
+    "yue": "yue-CN",
+}
+
+
+def _volc_frame(msg_type: int, flags: int, serialization: int, payload: bytes, seq: int | None = None) -> bytes:
+    """An SAUC binary frame: 4-byte header, optional i32 sequence, u32 payload
+    size, payload (all big-endian). Only positive/negative-sequence flags carry
+    a sequence number (flags 0b0001 / 0b0011)."""
+    out = bytearray([0x11, (msg_type << 4) | flags, (serialization << 4), 0x00])
+    if flags in (0b0001, 0b0011):
+        out.extend(struct.pack(">i", 0 if seq is None else seq))
+    out.extend(struct.pack(">I", len(payload)))
+    out.extend(payload)
+    return bytes(out)
+
+
+def _volc_parse_frame(data: bytes) -> dict[str, Any] | None:
+    """Parse a server frame. Returns None when truncated or compressed (the
+    client never asks for compression, so a compressed reply is unreadable)."""
+    if len(data) < 8:
+        return None
+    header_size = (data[0] & 0x0F) * 4
+    if header_size < 4 or len(data) < header_size + 4:
+        return None
+    msg_type = (data[1] >> 4) & 0x0F
+    flags = data[1] & 0x0F
+    compression = data[2] & 0x0F
+    if compression != 0:
+        return None
+    offset = header_size
+    seq: int | None = None
+    if flags in (0b0001, 0b0011):
+        if len(data) < offset + 4:
+            return None
+        seq = struct.unpack_from(">i", data, offset)[0]
+        offset += 4
+    if msg_type == 0b1111:  # error message: code u32, size u32, body
+        if len(data) < offset + 8:
+            return None
+        code, size = struct.unpack_from(">II", data, offset)
+        offset += 8
+        if len(data) < offset + size:
+            return None
+        return {"type": msg_type, "flags": flags, "seq": seq, "code": code, "payload": data[offset : offset + size]}
+    if len(data) < offset + 4:
+        return None
+    size = struct.unpack_from(">I", data, offset)[0]
+    offset += 4
+    if len(data) < offset + size:
+        return None
+    payload = data[offset : offset + size]
+    final = flags in (0b0010, 0b0011) or (seq is not None and seq < 0)
+    return {"type": msg_type, "flags": flags, "seq": seq, "payload": payload, "final": final}
+
+
+def _volc_result_text(payload: bytes) -> str | None:
+    """The transcript text in a full server response, or None when the payload
+    is not a JSON result."""
+    try:
+        obj = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    result = obj.get("result")
+    if isinstance(result, list):
+        result = result[0] if result else None
+    if isinstance(result, dict):
+        text = result.get("text")
+        if isinstance(text, str):
+            return text
+    text = obj.get("text")
+    return text if isinstance(text, str) else None
+
+
+class VolcengineTranscription:
+    """Volcengine (ByteDance Doubao) SAUC bigmodel ASR over WebSocket.
+
+    Freefall transcribes one push-to-talk recording at release, so this uses
+    the streaming-input endpoint (`bigmodel_nostream`, higher accuracy; it
+    answers after the negative sequence frame). `volcengine:<resource-id>`
+    picks the resource, default `volc.seedasr.sauc.duration` (Doubao streaming
+    ASR 2.0, hourly). Auth: `X-Api-Key` (new console `VOLCENGINE_API_KEY`) or
+    `X-Api-App-Key` + `X-Api-Access-Key` (old console `VOLCENGINE_APP_ID` +
+    `VOLCENGINE_ACCESS_TOKEN`)."""
+
+    MAX_SECONDS = 300.0
+
+    def __init__(
+        self,
+        resource_id: str,
+        credentials: VolcengineCredentials,
+        base_url: str = DEFAULT_VOLCENGINE_BASE_URL,
+        language: str = "",
+        *,
+        timeout_s: float = 20.0,
+    ):
+        self.resource_id = resource_id or DEFAULT_VOLCENGINE_RESOURCE
+        self.name = f"volcengine:{self.resource_id}"
+        self._creds = credentials
+        self.base_url = base_url or DEFAULT_VOLCENGINE_BASE_URL
+        self.language = normalize_language(language)
+        self.timeout_s = timeout_s
+        self.last_ms = 0.0
+
+    @property
+    def key_missing(self) -> bool:
+        return not self._creds.complete
+
+    def _scrub(self, text: str) -> str:
+        from ..redact import redact
+
+        return redact(text, self._creds.secrets())
+
+    def ws_url(self) -> str:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(self.base_url)
+        scheme = "ws" if parts.scheme == "http" else "wss"
+        path = parts.path.rstrip("/")
+        if "/sauc/" not in path:
+            path += _VOLCENGINE_ASR_PATH
+        return urlunsplit((scheme, parts.netloc, path, "", ""))
+
+    def first_request(self, uid: str) -> dict[str, Any]:
+        audio: dict[str, Any] = {"format": "pcm", "rate": LOCAL_RATE, "bits": 16, "channel": 1, "codec": "raw"}
+        # `language` is only accepted by the nostream endpoint (the default).
+        if self.language and "nostream" in _VOLCENGINE_ASR_PATH:
+            audio["language"] = _VOLCENGINE_LANGUAGES.get(self.language, self.language)
+        return {
+            "user": {"uid": uid},
+            "audio": audio,
+            "request": {
+                "model_name": "bigmodel",
+                "enable_itn": True,
+                "enable_punc": True,
+                "show_utterances": False,
+            },
+        }
+
+    def headers(self, connect_id: str, request_id: str) -> dict[str, str]:
+        headers = self._creds.headers()
+        headers.update(
+            {
+                "X-Api-Resource-Id": self.resource_id,
+                "X-Api-Connect-Id": connect_id,
+                "X-Api-Request-Id": request_id,
+                "X-Api-Sequence": "-1",
+            }
+        )
+        return headers
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        from websockets.asyncio.client import connect
+        from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+        from .sources import resample
+
+        if self.key_missing:
+            raise MissingSTTKey(self.name)
+        if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
+            raise AudioTooLong("Volcengine", seconds, self.MAX_SECONDS)
+
+        data = resample(pcm, rate, LOCAL_RATE) if rate != LOCAL_RATE else pcm
+        url = self.ws_url()
+        connect_id = str(uuid.uuid4())
+        request_id = str(uuid.uuid4())
+        first = _volc_frame(
+            0b0001,
+            0b0001,
+            0b0001,
+            json.dumps(self.first_request(connect_id)).encode("utf-8"),
+            seq=1,
+        )
+        # 200 ms of 16 kHz / 16-bit / mono PCM per audio frame.
+        chunk_bytes = LOCAL_RATE * 2 // 5
+        seq = 2
+        frames: list[bytes] = [first]
+        for i in range(0, len(data), chunk_bytes):
+            frames.append(_volc_frame(0b0010, 0b0001, 0b0000, data[i : i + chunk_bytes], seq=seq))
+            seq += 1
+        # Empty negative-sequence frame: tells the server the audio is complete.
+        frames.append(_volc_frame(0b0010, 0b0011, 0b0000, b"", seq=-seq))
+
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
+        t0 = time.perf_counter()
+        last_text: str | None = None
+        try:
+            async with connect(
+                url,
+                ssl=ssl_ctx,
+                additional_headers=self.headers(connect_id, request_id),
+                proxy=ws_proxy(url),
+                open_timeout=min(10.0, self.timeout_s),
+                ping_interval=None,
+                max_size=4 * 1024 * 1024,
+            ) as ws:
+                for frame in frames:
+                    await ws.send(frame)
+                async with asyncio.timeout(self.timeout_s):
+                    while True:
+                        try:
+                            raw = await ws.recv()
+                        except ConnectionClosed as exc:
+                            close = exc.rcvd or exc.sent
+                            code = close.code if close is not None else 1006
+                            if last_text is not None:
+                                return last_text.strip()
+                            raise RuntimeError(f"Volcengine ASR closed (code {code}) before a result") from None
+                        if isinstance(raw, str):
+                            raw = raw.encode("utf-8")
+                        # Server event flag 0b0100 with event 152 (SessionFinished): no payload
+                        # follows; fall back to the last transcript received.
+                        if len(raw) >= 8 and raw[1] == 0x94 and struct.unpack_from(">I", raw, 4)[0] == 152:
+                            if last_text is not None:
+                                break
+                            continue
+                        parsed = _volc_parse_frame(raw)
+                        if parsed is None:
+                            continue
+                        if parsed["type"] == 0b1111:
+                            code = parsed.get("code")
+                            body = _safe_error_text(parsed.get("payload", b""), 200)
+                            raise RuntimeError(self._scrub(f"Volcengine ASR error {code}: {body}"))
+                        if parsed["type"] != 0b1001:
+                            continue
+                        text = _volc_result_text(parsed["payload"])
+                        if text is not None:
+                            last_text = text
+                        if parsed.get("final"):
+                            break
+                if last_text is None:
+                    raise RuntimeError("Volcengine ASR returned no transcript")
+                return last_text.strip()
+        except InvalidStatus as exc:
+            status = exc.response.status_code
+            raise RuntimeError(f"STT HTTP {status}") from None
+        except TimeoutError:
+            if last_text is not None:
+                return last_text.strip()
+            raise RuntimeError("Volcengine ASR timed out waiting for a result") from None
+        except OSError as exc:
+            raise RuntimeError(self._scrub(f"Volcengine ASR connection failed: {exc}")) from None
+        finally:
+            self.last_ms = (time.perf_counter() - t0) * 1000
+
+
 class SpeechOff(RuntimeError):
     """Push to talk is off: the planner runs on this computer and no speech
     model was picked for it (public #1220, safety/egress.keep_local)."""
@@ -433,4 +757,7 @@ def make_stt(spec: str, config: Config) -> STT:
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
+    if vendor == "volcengine":
+        base = config.base_url("volcengine") or DEFAULT_VOLCENGINE_BASE_URL
+        return VolcengineTranscription(model, volcengine_credentials(config), base, language)
     raise ValueError(f"unknown STT {spec!r}")

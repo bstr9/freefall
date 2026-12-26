@@ -77,6 +77,15 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         r"\1" + MARK,
     ),
+    # Voice sessions: Volcengine header names echoed in an error are secret too.
+    (
+        re.compile(
+            r"((?:x-api-key|x-api-access-key|x-api-app-key|x-api-resource-id)\"?\s*[:=]\s*\"?)"
+            r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
+            re.I,
+        ),
+        r"\1" + MARK,
+    ),
     # api-key: ..., x-api-key=..., "api_key": "...", Authorization: <raw token>
     (
         re.compile(

@@ -39,6 +39,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
         "groq" => "Groq",
+        "volcengine" => "Volcengine (Doubao)",
         "jev" | "typesafe" => "TypeSafe",
         _ => return None,
     })
@@ -309,6 +310,10 @@ mod tests {
         );
         assert_eq!(recipient("jev", &none).as_deref(), Some("TypeSafe"));
         assert_eq!(recipient("groq:whisper-large-v3", &none).as_deref(), Some("Groq"));
+        assert_eq!(
+            recipient("volcengine:volc.seedasr.sauc.duration", &none).as_deref(),
+            Some("Volcengine (Doubao)")
+        );
         assert_eq!(recipient("whisper-local", &none), None);
         for local in ["parakeet:v3", "canary:180m-flash", "whisper:small", "off"] {
             assert_eq!(recipient(local, &none), None, "{local}");

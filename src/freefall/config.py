@@ -39,6 +39,11 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
+    # Volcengine (Doubao) speech-to-text. New console: one API key -> X-Api-Key.
+    # Old console: App ID + Access Token -> X-Api-App-Key + X-Api-Access-Key.
+    "volcengine": ["VOLCENGINE_API_KEY"],
+    "volcengine_app_id": ["VOLCENGINE_APP_ID"],
+    "volcengine_access_token": ["VOLCENGINE_ACCESS_TOKEN"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],
 }
@@ -57,6 +62,9 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.
     "whisper-local": "http://127.0.0.1:8178/v1",
+    # Volcengine (Doubao) speech-to-text: the SAUC WebSocket path is added by
+    # audio/stt.py when the base URL carries no /sauc/ path.
+    "volcengine": "https://openspeech.bytedance.com",
 }
 
 FREEFALL_ENVS = {

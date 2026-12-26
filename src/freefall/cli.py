@@ -158,6 +158,10 @@ def _key_vendor(spec: str) -> str | None:
 
 def _vendor_has_key(cfg: Config, spec: str) -> bool:
     key_vendor = _key_vendor(spec)
+    if key_vendor == "volcengine":
+        from .audio.stt import volcengine_credentials
+
+        return volcengine_credentials(cfg).complete
     return key_vendor is None or cfg.api_key(key_vendor) is not None
 
 
@@ -384,6 +388,7 @@ KEY_ENV_FOR = {
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
+    "volcengine": "VOLCENGINE_API_KEY (or VOLCENGINE_APP_ID + VOLCENGINE_ACCESS_TOKEN)",
 }
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
@@ -689,7 +694,10 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     if vendor != LOCAL_VENDOR:
         where = "sent to " + (cfg.base_url(vendor) or vendor)
         key = _key_vendor(cfg.stt)
-        missing = key is not None and cfg.api_key(key) is None
+        if key == "volcengine":
+            missing = not _vendor_has_key(cfg, cfg.stt)
+        else:
+            missing = key is not None and cfg.api_key(key) is None
         line = f"{cfg.stt}, audio is {where}{lang}" + (" (key missing)" if missing else "")
         fix = None
         if missing:
